@@ -1,0 +1,14 @@
+# A user's crate: it depends on xml2arrow and nothing else. The crate's own tests
+# cannot show that an exported macro works from outside, because every dependency
+# of xml2arrow is in scope for them.
+[package]
+name = "xml2arrow-downstream"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+xml2arrow = { path = "../.." }
+
+# Not a member of any workspace, so it resolves the way a separate crate does.
+[workspace]
