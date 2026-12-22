@@ -8,12 +8,7 @@
 //! is built or loaded, and again in `Parser::new`. A configuration mistake is
 //! an error at load rather than a wrong column at parse.
 
-use std::{
-    collections::HashSet,
-    fs::File,
-    io::{BufReader, BufWriter},
-    path::Path,
-};
+use std::{collections::HashSet, fs::File, io::BufWriter, path::Path};
 
 use crate::errors::{ConfigIssue, ConversionKind, Error, Result};
 use arrow::datatypes::DataType;
@@ -217,6 +212,15 @@ pub(crate) fn path_is_strictly_under(descendant: &str, ancestor: &str) -> bool {
     !paths_equal(descendant, ancestor) && path_is_under(descendant, ancestor)
 }
 
+/// The issue with a declared configuration version, if this release cannot read
+/// it. A config without one is version 1.
+fn unsupported_version(version: Option<u32>) -> Option<ConfigIssue> {
+    match version {
+        None | Some(1) => None,
+        Some(version) => Some(ConfigIssue::UnsupportedConfigVersion { version }),
+    }
+}
+
 /// Top-level configuration for XML to Arrow conversion.
 ///
 /// This struct holds a collection of `TableConfig` structs, each defining how a specific
@@ -241,6 +245,14 @@ pub(crate) fn path_is_strictly_under(descendant: &str, ancestor: &str) -> bool {
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
 #[non_exhaustive]
 pub struct Config {
+    /// The version of the configuration format the config is written in.
+    ///
+    /// Absent, or `1`, is the only format this release reads. Any other
+    /// version is rejected by [`Config::validate`], because its keys would
+    /// otherwise be ignored and the document parsed under rules the author did
+    /// not choose.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<u32>,
     /// A vector of `TableConfig` structs, each defining a table to be extracted from the XML.
     pub tables: Vec<TableConfig>,
     /// Parser options.
@@ -261,6 +273,7 @@ impl Config {
     /// Validates the configuration for structural correctness and field constraints.
     ///
     /// Checks performed:
+    /// - `version` must be absent or `1`.
     /// - Table names must be non-empty and unique across the configuration.
     /// - Table `xml_path` values must be non-empty and unique (segment-wise):
     ///   the path registry stores one table per path node, so a duplicate
@@ -275,6 +288,10 @@ impl Config {
     ///
     /// Returns an error if any of the above constraints are violated.
     pub fn validate(&self) -> Result<()> {
+        // First, because under another version no other finding means anything.
+        if let Some(issue) = unsupported_version(self.version) {
+            return Err(issue.into());
+        }
         // One pass per table rather than one pass per concern, so the first
         // error a broken config reports is the first problem in document
         // order rather than the first problem of whichever kind is checked
@@ -422,11 +439,7 @@ impl Config {
     /// *   `Error::UnsupportedConversion`: If a scale/offset is configured on a
     ///     non-float field.
     pub fn from_yaml_file(path: impl AsRef<Path>) -> Result<Self> {
-        let file = File::open(path)?;
-        let reader = BufReader::new(file);
-        let config: Config = yaml_serde::from_reader(reader).map_err(Error::Yaml)?;
-        config.validate()?;
-        Ok(config)
+        Self::from_yaml_bytes(&std::fs::read(path)?)
     }
 
     /// Parses a `Config` from a YAML string, validating it.
@@ -461,7 +474,27 @@ impl Config {
     /// *   [`Error::UnsupportedConversion`]: a scale or offset on a field whose
     ///     type does not support one.
     pub fn from_yaml_str(yaml: &str) -> Result<Self> {
-        let config: Config = yaml_serde::from_str(yaml).map_err(Error::Yaml)?;
+        Self::from_yaml_bytes(yaml.as_bytes())
+    }
+
+    /// Deserializes and validates, for both YAML loaders.
+    ///
+    /// A config for another version may lack a key this one requires, and then
+    /// fails here before validation can look at its version. The version is the
+    /// useful thing to report, so a failure reads it on its own first.
+    fn from_yaml_bytes(yaml: &[u8]) -> Result<Self> {
+        #[derive(Deserialize)]
+        struct DeclaredVersion {
+            #[serde(default)]
+            version: Option<u32>,
+        }
+
+        let config: Config = yaml_serde::from_slice(yaml).map_err(|error| {
+            yaml_serde::from_slice::<DeclaredVersion>(yaml)
+                .ok()
+                .and_then(|declared| unsupported_version(declared.version))
+                .map_or_else(|| Error::Yaml(error), Error::from)
+        })?;
         config.validate()?;
         Ok(config)
     }
@@ -627,6 +660,7 @@ impl ConfigBuilder {
     /// for any violation listed on [`Config::validate`].
     pub fn build(self) -> Result<Config> {
         let config = Config {
+            version: None,
             tables: self.tables,
             parser_options: self.parser_options,
         };
@@ -960,6 +994,7 @@ mod tests {
     fn test_config_yaml_roundtrip_preserves_values(
         #[values(
             Config {
+ version: None,
                 parser_options: Default::default(),
                 tables: vec![
                     TableConfig::new("table1", "/path/to", vec![], vec![
@@ -981,6 +1016,7 @@ mod tests {
                 ],
             },
             Config {
+ version: None,
                 parser_options: Default::default(),
                 tables: vec![]
             }
@@ -1152,6 +1188,7 @@ tables:
     #[test]
     fn test_yaml_write_invalid_path_returns_error() {
         let config = Config {
+            version: None,
             tables: vec![],
             parser_options: Default::default(),
         };
@@ -1296,6 +1333,40 @@ tables:
         assert_eq!(config.tables[0].fields[0].data_type, DType::Float64);
     }
 
+    /// Every loader rejects a version it does not read, including the macro's
+    /// and a config deserialized without a loader, which `Parser::new` checks.
+    #[rstest]
+    #[case("", None)]
+    #[case("version: 1", None)]
+    #[case("version: 0", Some(0))]
+    #[case("version: 2", Some(2))]
+    fn test_only_version_1_is_supported(#[case] line: &str, #[case] rejected: Option<u32>) {
+        let yaml = format!("{line}\ntables: []\n");
+        let deserialized: Config = yaml_serde::from_str(&yaml).unwrap();
+        for result in [
+            Config::from_yaml_str(&yaml).map(|_| ()),
+            crate::Parser::new(&deserialized).map(|_| ()),
+        ] {
+            match (result, rejected) {
+                (Ok(()), None) => {}
+                (
+                    Err(Error::InvalidConfig {
+                        reason: ConfigIssue::UnsupportedConfigVersion { version },
+                    }),
+                    Some(expected),
+                ) => assert_eq!(version, expected),
+                (result, _) => panic!("unexpected result for {line:?}: {result:?}"),
+            }
+        }
+    }
+
+    /// A config that is broken for another reason still reports that reason.
+    #[test]
+    fn test_version_check_does_not_hide_yaml_errors() {
+        let error = Config::from_yaml_str("version: 1\ntables: [{name: t}]").unwrap_err();
+        assert!(matches!(error, Error::Yaml(_)), "{error:?}");
+    }
+
     #[test]
     fn test_requires_attr_parsing_with_attribute_fields() {
         let config: Config = yaml_serde::from_str(
@@ -1415,6 +1486,7 @@ tables:
     #[test]
     fn test_duplicate_table_names_rejected() {
         let config = Config {
+            version: None,
             parser_options: Default::default(),
             tables: vec![
                 TableConfig::new("items", "/root/a", vec![], vec![]),
@@ -1429,6 +1501,7 @@ tables:
     #[test]
     fn test_empty_table_name_rejected() {
         let config = Config {
+            version: None,
             parser_options: Default::default(),
             tables: vec![TableConfig::new("", "/root", vec![], vec![])],
         };
@@ -1440,6 +1513,7 @@ tables:
     #[test]
     fn test_empty_table_xml_path_rejected() {
         let config = Config {
+            version: None,
             parser_options: Default::default(),
             tables: vec![TableConfig::new("items", "", vec![], vec![])],
         };
@@ -1503,6 +1577,7 @@ tables:
     #[test]
     fn test_duplicate_field_names_in_same_table_rejected() {
         let config = Config {
+            version: None,
             parser_options: Default::default(),
             tables: vec![TableConfig::new(
                 "items",
@@ -1526,6 +1601,7 @@ tables:
     #[test]
     fn test_same_field_name_in_different_tables_allowed() {
         let config = Config {
+            version: None,
             parser_options: Default::default(),
             tables: vec![
                 TableConfig::new(
@@ -1556,6 +1632,7 @@ tables:
     #[test]
     fn test_empty_field_name_rejected() {
         let config = Config {
+            version: None,
             parser_options: Default::default(),
             tables: vec![TableConfig::new(
                 "items",
@@ -1576,6 +1653,7 @@ tables:
     #[test]
     fn test_empty_field_xml_path_rejected() {
         let config = Config {
+            version: None,
             parser_options: Default::default(),
             tables: vec![TableConfig::new(
                 "items",
@@ -1596,6 +1674,7 @@ tables:
     #[test]
     fn test_field_path_not_under_table_path_rejected() {
         let config = Config {
+            version: None,
             parser_options: Default::default(),
             tables: vec![TableConfig::new(
                 "items",
@@ -1618,6 +1697,7 @@ tables:
         // "/root/items_other" starts with "/root/item" as a *string* but is
         // not under it as a *path* — the check must be segment-aware.
         let config = Config {
+            version: None,
             parser_options: Default::default(),
             tables: vec![TableConfig::new(
                 "items",
@@ -1639,6 +1719,7 @@ tables:
     fn test_field_path_equal_to_table_path_accepted() {
         // A field can capture the table element's own text content.
         let config = Config {
+            version: None,
             parser_options: Default::default(),
             tables: vec![TableConfig::new(
                 "items",
@@ -1659,6 +1740,7 @@ tables:
         // The path registry stores one table per node; a duplicate path
         // would silently starve the earlier table of rows.
         let config = Config {
+            version: None,
             parser_options: Default::default(),
             tables: vec![
                 TableConfig::new("a", "/data", vec![], vec![]),
@@ -1677,6 +1759,7 @@ tables:
         // "/data", "data" and "/data/" all resolve to the same registry
         // node, so they must count as duplicates regardless of spelling.
         let config = Config {
+            version: None,
             parser_options: Default::default(),
             tables: vec![
                 TableConfig::new("a", "/data", vec![], vec![]),
@@ -1690,6 +1773,7 @@ tables:
     #[test]
     fn test_field_path_under_table_path_accepted() {
         let config = Config {
+            version: None,
             parser_options: Default::default(),
             tables: vec![TableConfig::new(
                 "items",
@@ -1708,6 +1792,7 @@ tables:
     #[test]
     fn test_root_table_allows_any_field_path() {
         let config = Config {
+            version: None,
             parser_options: Default::default(),
             tables: vec![TableConfig::new(
                 "root",
@@ -1726,6 +1811,7 @@ tables:
     #[test]
     fn test_valid_config_passes_all_checks() {
         let config = Config {
+            version: None,
             parser_options: Default::default(),
             tables: vec![
                 TableConfig::new(
