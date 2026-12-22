@@ -1,4 +1,6 @@
 /target
+/tests/downstream/target
+/tests/downstream/Cargo.lock
 
 # Byte-compiled / optimized / DLL files
 __pycache__/
