@@ -1,5 +1,8 @@
 # Migrating to xml2arrow 0.20
 
+> **0.20.1** corrects two behaviors. Check them if you use `trim_text`, or have
+> a `version` key in a config; see [Changes in 0.20.1](#changes-in-0201).
+
 0.20 is the one release before 1.0 that asks for source changes. They are
 mechanical, and they are what lets every later release add configuration keys,
 parser options and data types without breaking your build.
@@ -268,3 +271,37 @@ it for every document that shares the config.
   configuration that is valid but cannot do what it looks like it does, such as
   a table that can never produce a row. The library never prints them, and
   they never change how a document parses.
+
+## Changes in 0.20.1
+
+### `trim_text` keeps whitespace inside a value
+
+`parser_options.trim_text` used to trim every piece of text the XML reader
+produced, and the reader splits text at each entity, comment, CDATA section and
+child element. Spaces beside one of those disappeared from the middle of the
+value:
+
+| Element, with `trim_text: true` | Before | 0.20.1 |
+|---|---|---|
+| `<v> Smith &amp; Sons </v>` | `Smith&Sons` | `Smith & Sons` |
+| `<v>a <!-- note -->b</v>` | `ab` | `a b` |
+| `<v> 4<!-- note --> 2 </v>`, as `Int32` | `42` | an error: `4 2` is not a number |
+
+Only the whitespace around the whole value is trimmed now. Values written
+without one of those inside them are unchanged, and so is whitespace written as
+CDATA or a character reference, which is still kept. Data parsed with
+`trim_text` by an earlier release may need parsing again.
+
+### A config for another version is rejected
+
+A config may declare `version: 1`, which means the same as leaving the key out.
+Any other version now fails when the config is loaded, with
+`ConfigIssue::UnsupportedConfigVersion`. Before, the key was ignored, so a config
+written for a later release could parse under the wrong rules without an error.
+
+If you added a `version` key of your own, to number your mapping file for
+example, rename it. Other unknown keys are still ignored.
+
+### `config_from_yaml!` needs no other dependency
+
+The macro used to compile only in a crate that depended on `yaml_serde` itself.
