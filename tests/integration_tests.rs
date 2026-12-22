@@ -1540,3 +1540,24 @@ tables:
         other => panic!("expected XmlParsing, got {other}"),
     }
 }
+
+#[test]
+fn test_trim_text_keeps_whitespace_inside_a_value() {
+    // Regression: the reader trimmed every text event, and a value reaches the
+    // parser in several events when it holds an entity, a comment or CDATA. So
+    // "Smith &amp; Sons" silently became "Smith&Sons".
+    let batches = parse_xml_file(
+        "<data><item><name>\n  Smith &amp; Sons  \n</name></item></data>",
+        r#"
+        parser_options: {trim_text: true}
+        tables:
+          - name: items
+            xml_path: /data
+            levels: []
+            fields:
+              - {name: name, xml_path: /data/item/name, data_type: Utf8}
+        "#,
+    );
+    let batch = batches.get("items").unwrap();
+    assert_array_values!(batch, "name", &["Smith & Sons"], StringArray);
+}

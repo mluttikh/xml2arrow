@@ -1,0 +1,7 @@
+<data>
+  <item>
+    <entity>  Smith &amp; Sons  </entity>
+    <comment> before <!-- note -->after </comment>
+    <cdata> <![CDATA[ kept ]]> </cdata>
+  </item>
+</data>

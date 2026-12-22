@@ -1,0 +1,9 @@
+# frozen snapshot — see tests/frozen_corpus.rs
+table: items
+rows: 1
+columns:
+  1. entity: Utf8 (not null)
+  2. comment: Utf8 (not null)
+  3. cdata: Utf8 (not null)
+data:
+  "Smith & Sons" | "before after" | " kept "
