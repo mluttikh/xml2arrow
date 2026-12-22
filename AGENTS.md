@@ -71,6 +71,10 @@ Inside `process_xml_events`, `process_xml_events_slice`, `handle_event`,
 ### 3. Behavioral contracts (pinned by tests — do not "fix" these)
 - Missing non-nullable **Utf8** yields `""`; missing non-nullable
   numerics/booleans raise `MissingRequiredField`. Intentional asymmetry.
+- A *present but empty* element (`<v></v>`, `<v/>`, empty CDATA) is `""` for
+  a Utf8 field even when nullable — null means *absent*. Tracked by
+  `FieldBuilder::present`, kept separate from `has_value` so the duplicate
+  guard still allows `<v/><v>2</v>`. Numerics/booleans: empty stays missing.
 - A repeated value-bearing occurrence of a field's element in one row raises
   `ParseKind::DuplicateValue` (never concatenate). A value-less repeat
   (`<v/><v>2</v>`) is fine.
