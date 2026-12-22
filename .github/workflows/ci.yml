@@ -38,6 +38,10 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Run tests
         run: cargo test
+      # A crate that depends on xml2arrow alone, which is what shows that the
+      # exported macro works outside this one.
+      - name: Test from a downstream crate
+        run: cargo test --manifest-path tests/downstream/Cargo.toml
 
   # --- API compatibility gates ---
   #
