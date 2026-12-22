@@ -46,6 +46,8 @@ values. A release that changes one of them on purpose re-records it and says so.
 | `self_closing_table_element` | a field's value is **dropped** when a different table's scope is on top of the stack when it arrives (`outer.n` is null although `<n>1</n>` is present) | declared field ownership |
 | `error_truncated_input` | a document cut off mid-element is rejected with `TruncatedInput` instead of returning the rows that closed before the cut | already changed in 0.20 (0.19 returned `Ok` with one row instead of two); `allow_truncated_input` restores the old result |
 | `error_duplicate_value`, `error_invalid_number`, `error_missing_required_field` | value errors end with the row index and byte offset of the failure | already changed in 0.20 (the message had no coordinates in 0.19; the text before the suffix is unchanged) |
+| `empty_and_absent_elements` | an empty `Utf8` element is `""` and only an absent one is null; an empty number is null either way | already changed in 0.20 (0.19 returned null for an empty element) |
+| `trim_text_beside_entities` | `trim_text` trims around the value and keeps whitespace inside it | already corrected in 0.20.1 (earlier releases dropped the spaces beside an entity, comment or CDATA section) |
 
 ## Adding a case
 

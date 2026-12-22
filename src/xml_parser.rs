@@ -206,6 +206,11 @@ struct FieldBuilder {
     /// `max_value_bytes`. Raised as `ValueTooLarge` when the row finalizes,
     /// which is also where the row coordinate is known.
     value_too_large: bool,
+    /// Whitespace read after the value so far, under `ParserOptions::trim_text`.
+    /// Whether it is trailing is unknown until the row ends: if more content
+    /// follows, it was inside the value and is put back; if not, it is dropped.
+    /// Always empty when `trim_text` is off.
+    held_whitespace: Vec<u8>,
 }
 
 /// Parses a boolean token from a byte slice, trimming ASCII whitespace first.
@@ -366,6 +371,7 @@ impl FieldBuilder {
             ever_matched: false,
             max_value_bytes,
             value_too_large: false,
+            held_whitespace: Vec::new(),
         }
     }
 
@@ -382,6 +388,52 @@ impl FieldBuilder {
             return;
         }
         self.current_value.extend_from_slice(value);
+    }
+
+    /// `set_current_value` under `ParserOptions::trim_text`: accumulates the
+    /// value without the whitespace around it.
+    ///
+    /// The trimming is done here rather than by the reader because the reader
+    /// sees events, not values. It splits text at every entity, comment, CDATA
+    /// section and child element, so trimming each piece turned `x &amp; y`
+    /// into `x&y`.
+    ///
+    /// `literal` is false for text the document spelled out, as CDATA or a
+    /// reference. Its whitespace was written on purpose and is kept, even at
+    /// the edges.
+    fn set_trimmed_value(&mut self, text: &[u8], literal: bool) {
+        let (content, trailing) = if literal {
+            let text = if self.current_value.is_empty() {
+                text.trim_ascii_start()
+            } else {
+                text
+            };
+            text.split_at(text.trim_ascii_end().len())
+        } else {
+            (text, &[][..])
+        };
+
+        if !content.is_empty() {
+            if !self.held_whitespace.is_empty() {
+                // Taken and handed back, so the buffer keeps its allocation.
+                let mut held = std::mem::take(&mut self.held_whitespace);
+                self.set_current_value(&held);
+                held.clear();
+                self.held_whitespace = held;
+            }
+            self.set_current_value(content);
+        } else if !literal {
+            // An empty CDATA section is a value; blank text is not, so that
+            // `<v> </v><v>2</v>` stays legal.
+            self.set_current_value(content);
+        }
+
+        // Held whitespace is no part of the value yet, so it must not trip
+        // `max_value_bytes`. It is still bounded by it: once past the cap,
+        // putting it back would be refused whatever its exact length.
+        if self.held_whitespace.len() <= self.max_value_bytes {
+            self.held_whitespace.extend_from_slice(trailing);
+        }
     }
 
     /// Appends the currently accumulated value to the Arrow array builder,
@@ -582,6 +634,7 @@ impl TableBuilder {
             // recoverable, at which point one oversized value would reject
             // every later row of the field.
             field_builder.value_too_large = false;
+            field_builder.held_whitespace.clear();
         }
         Ok(())
     }
@@ -728,6 +781,9 @@ struct XmlToArrowConverter {
     /// prefix); when `false`, the raw qualified `name()` is used, skipping the
     /// per-name `:` scan. Cached here so the hot path reads a plain `bool`.
     strip_namespaces: bool,
+    /// Mirror of `ParserOptions::trim_text`, read once per captured piece of
+    /// element text.
+    trim_text: bool,
     /// Per-batch flush thresholds (rows / raw value bytes). The
     /// collect-everything entry points pass `usize::MAX` for both; the row
     /// threshold stays there, so its per-row comparison is an always-false,
@@ -818,6 +874,7 @@ impl XmlToArrowConverter {
             error_on_unmatched_fields: config.parser_options.error_on_unmatched_fields,
             allow_truncated_input: config.parser_options.allow_truncated_input,
             strip_namespaces: config.parser_options.strip_namespaces,
+            trim_text: parser.inner.config.parser_options.trim_text,
             max_rows_per_batch: max_rows_per_batch.max(1),
             max_bytes_per_batch: max_bytes_per_batch.clamp(1, MAX_BATCH_BYTES_CEILING),
             pending_flush: None,
@@ -855,6 +912,34 @@ impl XmlToArrowConverter {
                 if table_idx == current_table_idx {
                     self.table_builders[table_idx].set_field_value_by_index(field_idx, value);
                 }
+            }
+        }
+    }
+
+    /// Adds a piece of element text to the fields listening at `node_id`,
+    /// applying `ParserOptions::trim_text`. Attributes, which the option never
+    /// covers, go to `set_field_value_for_node` directly.
+    #[inline]
+    fn add_element_text(&mut self, node_id: PathNodeId, text: &[u8], literal: bool) {
+        if self.trim_text {
+            self.add_trimmed_element_text(node_id, text, literal);
+        } else {
+            self.set_field_value_for_node(node_id, text);
+        }
+    }
+
+    /// The `trim_text` half of `add_element_text`. Out of line so that the
+    /// option costs `handle_event` one predictable branch and no code size.
+    #[inline(never)]
+    fn add_trimmed_element_text(&mut self, node_id: PathNodeId, text: &[u8], literal: bool) {
+        let Some(current_entry) = self.builder_stack.last() else {
+            return;
+        };
+        let info = self.compiled.registry.get_node_info(node_id);
+        for &(table_idx, field_idx) in &info.field_indices {
+            if table_idx == current_entry.table_idx {
+                self.table_builders[table_idx].field_builders[field_idx]
+                    .set_trimmed_value(text, literal);
             }
         }
     }
@@ -1573,10 +1658,9 @@ impl Parser {
     /// false` is the per-event optimization described in
     /// `ParserOptions::validate_closing_tags`.
     fn configure_reader<R>(&self, reader: &mut Reader<R>) {
+        // `trim_text` is deliberately not passed on: the reader would trim each
+        // event, not each value (see `FieldBuilder::set_trimmed_value`).
         let rc = reader.config_mut();
-        if self.inner.config.parser_options.trim_text {
-            rc.trim_text(true);
-        }
         if !self.inner.config.parser_options.validate_closing_tags {
             rc.check_end_names = false;
         }
@@ -1798,7 +1882,7 @@ fn handle_general_ref(
     if let Some(ch) = e.resolve_char_ref().map_err(Error::from_reader)? {
         let mut utf8_buf = [0u8; 4];
         let encoded = ch.encode_utf8(&mut utf8_buf);
-        xml_to_arrow_converter.set_field_value_for_node(node_id, encoded.as_bytes());
+        xml_to_arrow_converter.add_element_text(node_id, encoded.as_bytes(), false);
         return Ok(());
     }
 
@@ -1811,7 +1895,7 @@ fn handle_general_ref(
         .and_then(escape::resolve_predefined_entity);
     match resolved {
         Some(entity_text) => {
-            xml_to_arrow_converter.set_field_value_for_node(node_id, entity_text.as_bytes());
+            xml_to_arrow_converter.add_element_text(node_id, entity_text.as_bytes(), false);
         }
         None => {
             if let Some((meta, row_index)) = xml_to_arrow_converter.active_field_meta(node_id) {
@@ -1975,13 +2059,13 @@ fn handle_event<const PARSE_ATTRIBUTES: bool>(
         Event::Text(e) => {
             if let Some(node_id) = path_tracker.current() {
                 let text = e.into_inner();
-                xml_to_arrow_converter.set_field_value_for_node(node_id, &text);
+                xml_to_arrow_converter.add_element_text(node_id, &text, true);
             }
         }
         Event::CData(e) => {
             if let Some(node_id) = path_tracker.current() {
                 let text = e.into_inner();
-                xml_to_arrow_converter.set_field_value_for_node(node_id, &text);
+                xml_to_arrow_converter.add_element_text(node_id, &text, false);
             }
         }
         Event::End(_) => {
@@ -3765,6 +3849,76 @@ mod tests {
         assert_array_values!(batch, "value", vec!["trimmed"], StringArray);
 
         Ok(())
+    }
+
+    /// `trim_text` trims the value, not the events it arrives in. The reader
+    /// splits text at every entity, comment, CDATA section and child element,
+    /// so whitespace beside one of those is inside the value and stays.
+    ///
+    /// Only literal text is trimmed: whitespace the document spelled out, as
+    /// CDATA or a character reference, was put there on purpose.
+    #[rstest]
+    #[case::entity("<v> x &amp; y </v>", "x & y")]
+    #[case::only_entities("<v> &lt; &gt; </v>", "< >")]
+    #[case::character_reference("<v>a &#66; c</v>", "a B c")]
+    #[case::comment("<v> x<!-- c --> y </v>", "x y")]
+    #[case::cdata_inside("<v> a <![CDATA[b]]> c </v>", "a b c")]
+    #[case::cdata_edges_kept("<v>  <![CDATA[ a ]]>  </v>", " a ")]
+    #[case::referenced_space_kept("<v>  &#32;a&#32;  </v>", " a ")]
+    #[case::child_element("<v> x <b>ignored</b>y </v>", "x y")]
+    #[case::line_breaks("<v>\n\ta &amp;\n\tb\r\n</v>", "a &\n\tb")]
+    #[case::only_whitespace("<v> <!-- c --> </v>", "")]
+    #[case::empty_cdata("<v> <![CDATA[]]> </v>", "")]
+    #[case::blank_then_value("<v> </v><v> 2 </v>", "2")]
+    fn test_trim_text_trims_the_assembled_value(#[case] element: &str, #[case] expected: &str) {
+        // A second, plain row proves that held-back whitespace does not leak.
+        let xml = format!("<data><row>{element}</row><row><v>z</v></row></data>");
+        let yaml = r#"
+            parser_options: {trim_text: true}
+            tables:
+                - name: t
+                  xml_path: /data
+                  levels: []
+                  fields:
+                    - {name: v, xml_path: /data/row/v, data_type: Utf8, nullable: true}
+            "#;
+        let config = config_from_yaml!(yaml);
+        let parser = Parser::new(&config).unwrap();
+        let buffered = parser.parse(xml.as_bytes()).unwrap();
+        assert_eq!(buffered, parser.parse_slice(xml.as_bytes()).unwrap());
+        let streamed: Vec<_> = parser
+            .parse_batches(xml.as_bytes(), BatchOptions::default())
+            .map(|batch| batch.unwrap().batch)
+            .collect();
+        assert_eq!(streamed, [buffered["t"].clone()]);
+        assert_array_values!(buffered["t"], "v", vec![expected, "z"], StringArray);
+    }
+
+    /// Trimmed whitespace is not part of the value, so it does not count
+    /// against `max_value_bytes`; whitespace kept inside the value does.
+    #[rstest]
+    #[case("<v>    ab    </v>", true)]
+    #[case("<v>a &#98;</v>", true)]
+    #[case("<v>a     &#98;</v>", false)]
+    fn test_trim_text_and_max_value_bytes(#[case] element: &str, #[case] fits: bool) {
+        let xml = format!("<data><row>{element}</row></data>");
+        let config = config_from_yaml!(
+            r#"
+            parser_options: {trim_text: true, max_value_bytes: 3}
+            tables:
+                - name: t
+                  xml_path: /data
+                  levels: []
+                  fields:
+                    - {name: v, xml_path: /data/row/v, data_type: Utf8}
+            "#
+        );
+        let result = Parser::new(&config).unwrap().parse_slice(xml.as_bytes());
+        match result {
+            Ok(_) => assert!(fits),
+            Err(Error::ValueTooLarge { .. }) => assert!(!fits),
+            Err(e) => panic!("unexpected error: {e}"),
+        }
     }
 
     #[rstest]

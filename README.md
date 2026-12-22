@@ -49,7 +49,8 @@ how their fields are typed. The full schema is:
 
 ```yaml
 parser_options:
-  trim_text: <true|false>      # Trim whitespace from text nodes (default: false)
+  trim_text: <true|false>      # Trim the whitespace around an element's text
+                               # (default: false). Whitespace inside the value stays.
   stop_at_paths: [<xml_path>]  # Stop parsing after these closing tags (optional,
                                # useful for reading only a file header)
   strip_namespaces: <bool>     # Strip ns: prefixes before matching (default: true).

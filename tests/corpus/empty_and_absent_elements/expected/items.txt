@@ -1,0 +1,11 @@
+# frozen snapshot — see tests/frozen_corpus.rs
+table: items
+rows: 4
+columns:
+  1. s: Utf8 (nullable)
+  2. n: Int32 (nullable)
+data:
+  "" | null
+  "" | null
+  "" | null
+  null | null
