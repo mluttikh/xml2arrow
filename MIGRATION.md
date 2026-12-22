@@ -9,7 +9,8 @@ parser options and data types without breaking your build.
    five public types became `#[non_exhaustive]`, two error variants gained
    a field, `xml_path` became optional, and reader errors became opaque.
 3. [Behavioral](#behavioral-changes): value errors end with document
-   coordinates, and truncated documents are rejected.
+   coordinates, truncated documents are rejected, and empty elements read as
+   `""` in `Utf8` fields.
 4. [Deprecated](#deprecated-still-working): what still works, and what
    replaces it.
 5. [New](#new-no-action-needed): additions that need no action.
@@ -221,6 +222,20 @@ parser_options:
 When streaming, the error arrives at the end of the input, after earlier
 batches were already yielded. Treat an `Err` from a batch stream as
 invalidating everything the stream produced.
+
+### Empty elements are empty strings, not null
+
+In a nullable `Utf8` field, an element that is present but empty (`<v></v>` or
+`<v/>`) now yields `""`. Before 0.20 it yielded null, the same as an element
+that is absent. The same applies to an element holding only whitespace when
+`trim_text` is on. **Nothing fails to compile and no error is raised**, so check
+any code that relies on null here, such as `is_null` checks or null counts.
+
+An absent element is still null, and empty numeric and boolean elements are
+still treated as missing. If you want the previous result, map `""` to null
+after parsing, for example with `nullif` in Arrow compute, Polars or pandas.
+That also maps values that were already `""` before, such as an empty
+attribute.
 
 ## Deprecated, still working
 
