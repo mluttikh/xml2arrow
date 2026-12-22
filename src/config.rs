@@ -34,7 +34,9 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
 #[non_exhaustive]
 pub struct ParserOptions {
-    /// Whether to trim whitespace from text nodes. Defaults to false.
+    /// Whether to trim the whitespace around an element's text. Defaults to
+    /// false. Whitespace inside the value stays, and so does whitespace written
+    /// as CDATA or a character reference. Attributes are never trimmed.
     #[serde(default)]
     pub trim_text: bool,
     /// Optional XML paths where parsing should stop after the closing tag.

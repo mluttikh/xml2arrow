@@ -1,0 +1,10 @@
+parser_options:
+  trim_text: true
+tables:
+  - name: items
+    xml_path: /data
+    levels: []
+    fields:
+      - {name: entity, xml_path: /data/item/entity, data_type: Utf8}
+      - {name: comment, xml_path: /data/item/comment, data_type: Utf8}
+      - {name: cdata, xml_path: /data/item/cdata, data_type: Utf8}

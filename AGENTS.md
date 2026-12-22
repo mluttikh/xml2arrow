@@ -83,6 +83,10 @@ Inside `process_xml_events`, `process_xml_events_slice`, `handle_event`,
   captured fields are ignored.
 - Attribute values get XML 1.0 normalization (tab/CR/LF → space) and entity
   decoding; element text is taken raw (spec-required difference).
+- `trim_text` trims the assembled value, never the pieces the reader delivers it
+  in, and never whitespace written as CDATA or a character reference. Do not
+  hand the option to quick-xml: it trims per event, which drops the spaces in
+  `x &amp; y`.
 - With `validate_attributes: false`, duplicate attributes concatenate — a
   documented trusted-input trade-off.
 - Boolean parsing trims whitespace and accepts `true/false/1/0/yes/no/on/off/t/f/y/n`
