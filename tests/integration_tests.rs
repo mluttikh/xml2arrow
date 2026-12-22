@@ -1561,3 +1561,41 @@ fn test_trim_text_keeps_whitespace_inside_a_value() {
     let batch = batches.get("items").unwrap();
     assert_array_values!(batch, "name", &["Smith & Sons"], StringArray);
 }
+
+#[test]
+fn test_config_for_a_newer_version_is_rejected_by_name() {
+    // Regression: `version:` was an unknown key and ignored, so a config
+    // written for a later format either parsed under rules its author did not
+    // choose, or failed with "missing field `levels`".
+    let loads_otherwise = r#"
+        version: 2
+        tables:
+          - name: header
+            xml_path: /report/header
+            row: "."
+            levels: []
+            fields:
+              - {name: title, xml_path: /report/header/title, data_type: Utf8}
+        "#;
+    let has_other_keys = r#"
+        version: 2
+        tables:
+          - name: header
+            scope: /report/header
+            row: "."
+            fields:
+              - {name: title, path: title, data_type: Utf8}
+        "#;
+    for yaml in [loads_otherwise, has_other_keys] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.yaml");
+        std::fs::write(&path, yaml).unwrap();
+        for result in [Config::from_yaml_str(yaml), Config::from_yaml_file(&path)] {
+            let message = result.unwrap_err().to_string();
+            assert!(
+                message.contains("version 2") && message.contains("newer release"),
+                "unhelpful error: {message}"
+            );
+        }
+    }
+}
