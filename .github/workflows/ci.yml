@@ -43,6 +43,17 @@ jobs:
       - name: Test from a downstream crate
         run: cargo test --manifest-path tests/downstream/Cargo.toml
 
+  msrv:
+    name: Minimum Rust version
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      # Keep in step with `rust-version` in Cargo.toml.
+      - uses: dtolnay/rust-toolchain@1.88
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo check --locked
+      - run: cargo check --locked --features python
+
   # --- API compatibility gates ---
   #
   # The crate promises that no release removes or changes a public item without
