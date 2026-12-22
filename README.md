@@ -48,6 +48,7 @@ The YAML configuration defines which parts of the XML document become tables and
 how their fields are typed. The full schema is:
 
 ```yaml
+version: 1                     # Optional. This release rejects any other version.
 parser_options:
   trim_text: <true|false>      # Trim the whitespace around an element's text
                                # (default: false). Whitespace inside the value stays.
