@@ -958,12 +958,11 @@ impl DType {
 
 /// Creates a `Config` struct from a YAML string literal.
 ///
-/// This is a convenience wrapper around `yaml_serde::from_str` followed by
-/// `Config::validate`. It is intended for tests and small examples where the
+/// This is a convenience wrapper around [`Config::from_yaml_str`]. It is intended for tests and small examples where the
 /// YAML is known to be valid at the call site — invalid YAML or a failing
 /// validation will `panic!`. For production code that loads YAML from user
-/// input or files, use [`Config::from_yaml_file`] or `yaml_serde::from_str`
-/// directly and handle the error.
+/// input or files, call [`Config::from_yaml_file`] or
+/// [`Config::from_yaml_str`] and handle the error.
 ///
 /// The macro is purely syntactic convenience: the YAML string is parsed at
 /// runtime, when the expanded expression is evaluated. Rust does not support
@@ -971,14 +970,12 @@ impl DType {
 #[macro_export]
 macro_rules! config_from_yaml {
     ($yaml:expr) => {{
-        match yaml_serde::from_str::<$crate::config::Config>($yaml) {
-            Ok(config) => {
-                if let Err(e) = config.validate() {
-                    panic!("Invalid configuration: {:?}", e);
-                }
-                config
-            }
-            Err(e) => panic!("Invalid YAML configuration: {}", e),
+        // Only `$crate` paths: the caller's crate need not depend on anything
+        // xml2arrow itself uses.
+        match $crate::config::Config::from_yaml_str($yaml) {
+            Ok(config) => config,
+            Err($crate::Error::Yaml(e)) => panic!("Invalid YAML configuration: {}", e),
+            Err(e) => panic!("Invalid configuration: {:?}", e),
         }
     }};
 }
