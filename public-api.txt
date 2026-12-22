@@ -38,6 +38,7 @@ impl core::panic::unwind_safe::UnwindSafe for xml2arrow::config::DType
 #[non_exhaustive] pub struct xml2arrow::config::Config
 pub xml2arrow::config::Config::parser_options: xml2arrow::config::ParserOptions
 pub xml2arrow::config::Config::tables: alloc::vec::Vec<xml2arrow::config::TableConfig>
+pub xml2arrow::config::Config::version: core::option::Option<u32>
 impl xml2arrow::config::Config
 pub fn xml2arrow::config::Config::builder() -> xml2arrow::config::ConfigBuilder
 pub fn xml2arrow::config::Config::from_yaml_file(impl core::convert::AsRef<std::path::Path>) -> xml2arrow::errors::Result<Self>
@@ -227,6 +228,8 @@ pub xml2arrow::errors::ConfigIssue::SingleTableRequired
 pub xml2arrow::errors::ConfigIssue::SingleTableRequired::output_tables: usize
 pub xml2arrow::errors::ConfigIssue::TablePathMissing
 pub xml2arrow::errors::ConfigIssue::TablePathMissing::table: alloc::string::String
+pub xml2arrow::errors::ConfigIssue::UnsupportedConfigVersion
+pub xml2arrow::errors::ConfigIssue::UnsupportedConfigVersion::version: u32
 impl core::convert::From<xml2arrow::errors::ConfigIssue> for xml2arrow::errors::Error
 pub fn xml2arrow::errors::Error::from(xml2arrow::errors::ConfigIssue) -> Self
 impl core::fmt::Debug for xml2arrow::errors::ConfigIssue
@@ -590,6 +593,7 @@ impl<'p, S> core::panic::unwind_safe::UnwindSafe for xml2arrow::BatchStream<'p, 
 #[non_exhaustive] pub struct xml2arrow::Config
 pub xml2arrow::Config::parser_options: xml2arrow::config::ParserOptions
 pub xml2arrow::Config::tables: alloc::vec::Vec<xml2arrow::config::TableConfig>
+pub xml2arrow::Config::version: core::option::Option<u32>
 impl xml2arrow::config::Config
 pub fn xml2arrow::config::Config::builder() -> xml2arrow::config::ConfigBuilder
 pub fn xml2arrow::config::Config::from_yaml_file(impl core::convert::AsRef<std::path::Path>) -> xml2arrow::errors::Result<Self>

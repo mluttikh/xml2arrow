@@ -432,6 +432,12 @@ pub enum ConfigIssue {
         /// How many output tables the config actually has.
         output_tables: usize,
     },
+    /// The config declares a `version` of the configuration format that this
+    /// release does not read.
+    UnsupportedConfigVersion {
+        /// The version the config declares.
+        version: u32,
+    },
 }
 
 // --- Display -----------------------------------------------------------------
@@ -569,6 +575,10 @@ impl fmt::Display for Error {
 impl fmt::Display for ConfigIssue {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            ConfigIssue::UnsupportedConfigVersion { version } => write!(
+                f,
+                "This config declares configuration version {version}, but this release of xml2arrow reads only version 1; it needs a newer release"
+            ),
             ConfigIssue::EmptyTableName => f.write_str("Table name must not be empty"),
             ConfigIssue::DuplicateTableName { name } => write!(f, "Duplicate table name '{name}'"),
             ConfigIssue::DuplicateTablePath {
