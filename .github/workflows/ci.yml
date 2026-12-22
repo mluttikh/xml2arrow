@@ -79,7 +79,9 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - uses: taiki-e/install-action@v2
         with:
-          tool: cargo-public-api
+          # Pinned for the same reason as the nightly: a new release can render
+          # the same API differently (0.53.0 rewrote the auto-trait bounds).
+          tool: cargo-public-api@0.52.0
       # The same shape as the frozen corpus: a checked-in snapshot, regenerated
       # and compared. An intentional API change is a reviewable diff in
       # public-api.txt; an accidental removal is a failing job.
