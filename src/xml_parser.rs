@@ -1,1172 +1,37 @@
-//! XML-to-Arrow parsing pipeline.
+//! The public parser, and the part of it that reads XML.
 //!
-//! This module is intentionally organized as a top-down narrative of the parsing flow:
-//! 1) Build per-table and per-field builders that accumulate values into Arrow arrays.
-//! 2) Stream XML events and track the current path using integer IDs (via `PathRegistry`).
-//! 3) On element boundaries, push/pop table context and finalize rows deterministically.
-//! 4) After streaming, finish builders into `RecordBatch`es and return an ordered map.
-//!
-//! The guiding goals are: single-pass parsing, predictable O(1) lookups, and minimal
-//! allocation in the hot path.
-//! This means we front-load configuration validation and path compilation so the
-//! event loop can focus on direct indexing and appends.
+//! [`Parser`] compiles a config into a plan and starts an engine on it for each
+//! document. This module reads the XML events, through quick-xml, and tells the
+//! engine what they mean: an element opened, some text, an element closed. What
+//! to do with them is up to the engine.
 use std::io::BufRead;
 use std::iter::FusedIterator;
 use std::marker::PhantomData;
 use std::sync::Arc;
 
-use arrow::array::{
-    Array, BooleanBuilder, Float32Builder, Float64Builder, Int8Builder, Int16Builder, Int32Builder,
-    Int64Builder, RecordBatch, RecordBatchReader, StringBuilder, UInt8Builder, UInt16Builder,
-    UInt32Builder, UInt64Builder,
-};
-use arrow::datatypes::{DataType, Field, Schema, SchemaRef};
+use arrow::array::{RecordBatch, RecordBatchReader};
+use arrow::datatypes::SchemaRef;
 use indexmap::IndexMap;
 use quick_xml::Reader;
 use quick_xml::XmlVersion;
 use quick_xml::encoding::Decoder;
 use quick_xml::escape;
-use quick_xml::events::attributes::Attributes;
-use quick_xml::events::{BytesRef, Event};
+use quick_xml::events::{BytesRef, BytesStart, Event};
 
 use crate::Config;
-use crate::config::{DType, FieldConfig, TableConfig};
+use crate::engine::Engine;
 use crate::errors::ConfigIssue;
 use crate::errors::Error;
-use crate::errors::ErrorLocation;
-use crate::errors::ParseKind;
 use crate::errors::Result;
-use crate::errors::UnmatchedField;
 use crate::lint::Lint;
-use crate::path_registry::{PathNodeId, PathNodeInfo, PathRegistry, PathTracker};
-
-// === Field-level accumulation ===
-
-/// Enum-based array builder that avoids dynamic dispatch (`Box<dyn ArrayBuilder>`)
-/// in the hot path. Each variant holds the concrete Arrow builder type directly.
-enum TypedArrayBuilder {
-    Boolean(BooleanBuilder),
-    Int8(Int8Builder),
-    UInt8(UInt8Builder),
-    Int16(Int16Builder),
-    UInt16(UInt16Builder),
-    Int32(Int32Builder),
-    UInt32(UInt32Builder),
-    Int64(Int64Builder),
-    UInt64(UInt64Builder),
-    Float32(Float32Builder),
-    Float64(Float64Builder),
-    Utf8(StringBuilder),
-}
-
-impl TypedArrayBuilder {
-    fn from_dtype(data_type: DType) -> Self {
-        match data_type {
-            DType::Boolean => Self::Boolean(BooleanBuilder::default()),
-            DType::Int8 => Self::Int8(Int8Builder::default()),
-            DType::UInt8 => Self::UInt8(UInt8Builder::default()),
-            DType::Int16 => Self::Int16(Int16Builder::default()),
-            DType::UInt16 => Self::UInt16(UInt16Builder::default()),
-            DType::Int32 => Self::Int32(Int32Builder::default()),
-            DType::UInt32 => Self::UInt32(UInt32Builder::default()),
-            DType::Int64 => Self::Int64(Int64Builder::default()),
-            DType::UInt64 => Self::UInt64(UInt64Builder::default()),
-            DType::Float32 => Self::Float32(Float32Builder::default()),
-            DType::Float64 => Self::Float64(Float64Builder::default()),
-            DType::Utf8 => Self::Utf8(StringBuilder::default()),
-        }
-    }
-
-    /// Replaces this builder with an empty one sized for `rows` values.
-    ///
-    /// `finish()` hands the buffers to the finished array and leaves the
-    /// builder at zero capacity, so a streaming table re-grows every column
-    /// through the whole doubling sequence on each batch — around thirteen
-    /// reallocations per column at the default 8192-row threshold. Sizing the
-    /// next batch from the one just emitted turns that into one allocation.
-    ///
-    /// `Utf8` takes `data_capacity` for its value buffer as well; the row count
-    /// alone would only cover the offsets.
-    fn reset_with_capacity(&mut self, rows: usize, data_capacity: usize) {
-        match self {
-            Self::Boolean(b) => *b = BooleanBuilder::with_capacity(rows),
-            Self::Int8(b) => *b = Int8Builder::with_capacity(rows),
-            Self::UInt8(b) => *b = UInt8Builder::with_capacity(rows),
-            Self::Int16(b) => *b = Int16Builder::with_capacity(rows),
-            Self::UInt16(b) => *b = UInt16Builder::with_capacity(rows),
-            Self::Int32(b) => *b = Int32Builder::with_capacity(rows),
-            Self::UInt32(b) => *b = UInt32Builder::with_capacity(rows),
-            Self::Int64(b) => *b = Int64Builder::with_capacity(rows),
-            Self::UInt64(b) => *b = UInt64Builder::with_capacity(rows),
-            Self::Float32(b) => *b = Float32Builder::with_capacity(rows),
-            Self::Float64(b) => *b = Float64Builder::with_capacity(rows),
-            Self::Utf8(b) => *b = StringBuilder::with_capacity(rows, data_capacity),
-        }
-    }
-
-    fn finish(&mut self) -> Arc<dyn Array> {
-        match self {
-            Self::Boolean(b) => Arc::new(b.finish()),
-            Self::Int8(b) => Arc::new(b.finish()),
-            Self::UInt8(b) => Arc::new(b.finish()),
-            Self::Int16(b) => Arc::new(b.finish()),
-            Self::UInt16(b) => Arc::new(b.finish()),
-            Self::Int32(b) => Arc::new(b.finish()),
-            Self::UInt32(b) => Arc::new(b.finish()),
-            Self::Int64(b) => Arc::new(b.finish()),
-            Self::UInt64(b) => Arc::new(b.finish()),
-            Self::Float32(b) => Arc::new(b.finish()),
-            Self::Float64(b) => Arc::new(b.finish()),
-            Self::Utf8(b) => Arc::new(b.finish()),
-        }
-    }
-}
-
-/// The subset of a `FieldConfig` that the hot path and its error messages need.
-///
-/// `FieldBuilder` used to hold a full `FieldConfig` clone (including `data_type`,
-/// which is consumed once at construction). Storing only what the runtime reads
-/// keeps the builder narrower and decouples it from future additions to
-/// `FieldConfig`.
-struct FieldMeta {
-    name: String,
-    xml_path: String,
-    nullable: bool,
-    scale: Option<f64>,
-    offset: Option<f64>,
-}
-
-impl FieldMeta {
-    fn from_config(fc: &FieldConfig) -> Self {
-        Self {
-            name: fc.name.clone(),
-            xml_path: fc.path().to_string(),
-            nullable: fc.nullable,
-            scale: fc.scale,
-            offset: fc.offset,
-        }
-    }
-}
-
-/// Builds Arrow arrays for a single field based on parsed XML data.
-///
-/// This struct manages the accumulation of values from the XML and their conversion
-/// to the appropriate Arrow data type. It also handles null values and applies
-/// scaling and offset transformations if configured.
-struct FieldBuilder {
-    /// The runtime-relevant subset of the field's configuration.
-    meta: FieldMeta,
-    /// The Arrow array builder used to construct the array (enum dispatch, no vtable).
-    array_builder: TypedArrayBuilder,
-    /// Indicates whether the builder has received any values for the current row.
-    ///
-    /// Doubles as the repeated-element guard: when a field's element is
-    /// *entered* while `has_value` is already set for the current row, the
-    /// element appeared twice — historically the raw bytes were silently
-    /// concatenated ("1" + "2" → 12 for an Int32), fabricating values; now it
-    /// is a `ParseError` (see `enter_field_element`). Text split
-    /// across multiple events *within* one element (text + CDATA, entity
-    /// references) never trips this: no re-entry happens in between.
-    has_value: bool,
-    /// Whether the field's *element* occurred in the current row, with or
-    /// without text. Distinct from `has_value` because XML distinguishes an
-    /// absent element from a present-but-empty one: `<v></v>` and `<v/>` are
-    /// the two spellings of an element with no content (XML 1.0 §3.1), whose
-    /// string value is `""` (XPath string-value; XSD reserves `xsi:nil` for
-    /// "no value"). Only the `Utf8` append consults it — an empty string is a
-    /// string, but not a number or a boolean.
-    ///
-    /// Kept apart from `has_value` so the repeated-element guard keeps its
-    /// "at most one *value-bearing* occurrence" rule: `<v/><v>2</v>` is legal.
-    present: bool,
-    /// Pre-computed `meta.scale.is_some() || meta.offset.is_some()`. The
-    /// per-row float append path is hot enough that gating the `Option` loads
-    /// behind a single `bool` measurably outperforms unconditionally probing
-    /// both `scale` and `offset` on every value.
-    has_transform: bool,
-    /// Temporary storage for accumulating the current value from potentially
-    /// multiple XML text nodes. Held as raw bytes so the hot loop never pays
-    /// `str::from_utf8` per event — validation happens once, at append time,
-    /// and only for `Utf8` fields. Numeric and boolean parsers consume bytes
-    /// directly.
-    current_value: Vec<u8>,
-    /// Whether this field ever captured a value *anywhere* in the document —
-    /// the signal behind `ParserOptions::error_on_unmatched_fields`. Unlike
-    /// `has_value` it is never reset between rows.
-    ///
-    /// Set unconditionally rather than behind a check of the option: it is one
-    /// store into a cache line the same append is already dirtying, which is
-    /// cheaper than the branch that would guard it.
-    ever_matched: bool,
-    /// Largest value this field may accumulate, or `usize::MAX` when
-    /// unconfigured — so the per-append comparison is an always-false,
-    /// perfectly predicted branch on the common path.
-    max_value_bytes: usize,
-    /// Set when an append was refused because it would have crossed
-    /// `max_value_bytes`. Raised as `ValueTooLarge` when the row finalizes,
-    /// which is also where the row coordinate is known.
-    value_too_large: bool,
-    /// Whitespace read after the value so far, under `ParserOptions::trim_text`.
-    /// Whether it is trailing is unknown until the row ends: if more content
-    /// follows, it was inside the value and is put back; if not, it is dropped.
-    /// Always empty when `trim_text` is off.
-    held_whitespace: Vec<u8>,
-}
-
-/// Parses a boolean token from a byte slice, trimming ASCII whitespace first.
-/// Returns `Ok(Some(bool))` for valid tokens, `Ok(None)` for empty/whitespace-only input,
-/// or `Err(())` for unrecognized values. Operating on bytes lets the caller skip
-/// `str::from_utf8` on the hot path; the boolean vocabulary is ASCII-only so
-/// `eq_ignore_ascii_case` on bytes is semantically equivalent to the string form.
-fn parse_boolean_token(value: &[u8]) -> std::result::Result<Option<bool>, ()> {
-    let trimmed = value.trim_ascii();
-    if trimmed.is_empty() {
-        return Ok(None);
-    }
-    if trimmed.eq_ignore_ascii_case(b"false")
-        || trimmed == b"0"
-        || trimmed.eq_ignore_ascii_case(b"no")
-        || trimmed.eq_ignore_ascii_case(b"n")
-        || trimmed.eq_ignore_ascii_case(b"f")
-        || trimmed.eq_ignore_ascii_case(b"off")
-    {
-        Ok(Some(false))
-    } else if trimmed.eq_ignore_ascii_case(b"true")
-        || trimmed == b"1"
-        || trimmed.eq_ignore_ascii_case(b"yes")
-        || trimmed.eq_ignore_ascii_case(b"y")
-        || trimmed.eq_ignore_ascii_case(b"t")
-        || trimmed.eq_ignore_ascii_case(b"on")
-    {
-        Ok(Some(true))
-    } else {
-        Err(())
-    }
-}
-
-/// Helper macro to reduce boilerplate for parsing and appending integer values.
-/// `$value` is a `&[u8]`; `atoi` already consumes bytes, so this is the natural
-/// representation. On failure we fall back to `str::parse` purely to surface
-/// the underlying `IntErrorKind` (overflow, invalid digit, etc.) in the error
-/// message — this path only runs when parsing fails, so the extra UTF-8 check
-/// is free for the hot case.
-///
-/// Surrounding ASCII whitespace is ignored: data XML routinely
-/// pretty-prints values, `trim_text` never covers attributes, and the boolean
-/// path already trims — numerics matching it makes whitespace tolerance
-/// uniform. `trim_ascii` is a zero-copy subslice; for already-clean values
-/// both scans terminate on the first byte, so the hot path pays two
-/// predictable compares. A whitespace-only value counts as *missing* (null
-/// when nullable, `MissingRequiredField` otherwise), exactly like boolean.
-/// The `ParseError` for genuinely bad text keeps the raw untrimmed value so
-/// diagnostics show what the document actually contained.
-macro_rules! append_int {
-    ($builder:expr, $value:expr, $has_value:expr, $field_config:expr, $ty:ty, $type_name:expr) => {{
-        let trimmed = $value.trim_ascii();
-        if $has_value && !trimmed.is_empty() {
-            // NOT `atoi::atoi`: that parses the longest digit *prefix* and
-            // silently discards the rest — "3x" became 3 and "1.5" became 1.
-            // The checked radix-10 primitive reports how many bytes it
-            // consumed, so requiring full consumption rejects trailing
-            // garbage while keeping the digits-only fast path branch-free.
-            // Overflow (None with bytes consumed) and every partial match
-            // fall through to `str::parse` purely for its precise error.
-            match <$ty as atoi::FromRadix10SignedChecked>::from_radix_10_signed_checked(trimmed) {
-                (Some(val), used) if used == trimmed.len() => $builder.append_value(val),
-                _ => {
-                    let as_str = std::str::from_utf8(trimmed).unwrap_or("");
-                    match as_str.parse::<$ty>() {
-                        Ok(val) => $builder.append_value(val),
-                        Err(e) => {
-                            return Err(Error::ParseError {
-                                field: Arc::from($field_config.name.as_str()),
-                                path: Arc::from($field_config.xml_path.as_str()),
-                                value: String::from_utf8_lossy($value).into_owned(),
-                                kind: ParseKind::InvalidNumber {
-                                    type_name: $type_name,
-                                    reason: e.to_string(),
-                                },
-                                location: Box::default(),
-                            });
-                        }
-                    }
-                }
-            }
-        } else if $field_config.nullable {
-            $builder.append_null();
-        } else {
-            return Err(Error::MissingRequiredField {
-                field: Arc::from($field_config.name.as_str()),
-                path: Arc::from($field_config.xml_path.as_str()),
-                location: Box::default(),
-            });
-        }
-    }};
-}
-
-/// Helper macro for parsing and appending float values using `fast_float2`.
-///
-/// Applies `scale` and `offset` only when `$has_transform` is true. The flag
-/// is computed once at builder construction; gating the `Option` loads behind
-/// it avoids two memory loads + branches per value in the (very common) case
-/// where neither transform is configured. `scale as $ty` is a no-op for `f64`
-/// and a truncating cast for `f32`.
-///
-/// Whitespace handling mirrors `append_int!` (see its doc): surrounding ASCII
-/// whitespace is ignored, whitespace-only counts as missing.
-macro_rules! append_float {
-    ($builder:expr, $value:expr, $has_value:expr, $field_config:expr, $has_transform:expr, $ty:ty, $type_name:expr) => {{
-        let trimmed = $value.trim_ascii();
-        if $has_value && !trimmed.is_empty() {
-            match fast_float2::parse::<$ty, _>(trimmed) {
-                Ok(mut val) => {
-                    if $has_transform {
-                        #[allow(clippy::cast_possible_truncation)]
-                        if let Some(scale) = $field_config.scale {
-                            val *= scale as $ty;
-                        }
-                        #[allow(clippy::cast_possible_truncation)]
-                        if let Some(offset) = $field_config.offset {
-                            val += offset as $ty;
-                        }
-                    }
-                    $builder.append_value(val);
-                }
-                Err(e) => {
-                    return Err(Error::ParseError {
-                        field: Arc::from($field_config.name.as_str()),
-                        path: Arc::from($field_config.xml_path.as_str()),
-                        value: String::from_utf8_lossy($value).into_owned(),
-                        kind: ParseKind::InvalidNumber {
-                            type_name: $type_name,
-                            reason: e.to_string(),
-                        },
-                        location: Box::default(),
-                    });
-                }
-            }
-        } else if $field_config.nullable {
-            $builder.append_null();
-        } else {
-            return Err(Error::MissingRequiredField {
-                field: Arc::from($field_config.name.as_str()),
-                path: Arc::from($field_config.xml_path.as_str()),
-                location: Box::default(),
-            });
-        }
-    }};
-}
-
-impl FieldBuilder {
-    fn new(field_config: &FieldConfig, max_value_bytes: usize) -> Self {
-        let array_builder = TypedArrayBuilder::from_dtype(field_config.data_type);
-        let has_transform = field_config.scale.is_some() || field_config.offset.is_some();
-        Self {
-            meta: FieldMeta::from_config(field_config),
-            array_builder,
-            has_value: false,
-            present: false,
-            has_transform,
-            current_value: Vec::with_capacity(128),
-            ever_matched: false,
-            max_value_bytes,
-            value_too_large: false,
-            held_whitespace: Vec::new(),
-        }
-    }
-
-    #[inline]
-    fn set_current_value(&mut self, value: &[u8]) {
-        self.has_value = true;
-        self.ever_matched = true;
-        // Refuse the append rather than truncating into it: a value that stops
-        // mid-way is corrupt data, and the point of the cap is to bound memory,
-        // not to salvage the value. The row raises `ValueTooLarge` when it
-        // finalizes.
-        if self.current_value.len() + value.len() > self.max_value_bytes {
-            self.value_too_large = true;
-            return;
-        }
-        self.current_value.extend_from_slice(value);
-    }
-
-    /// `set_current_value` under `ParserOptions::trim_text`: accumulates the
-    /// value without the whitespace around it.
-    ///
-    /// The trimming is done here rather than by the reader because the reader
-    /// sees events, not values. It splits text at every entity, comment, CDATA
-    /// section and child element, so trimming each piece turned `x &amp; y`
-    /// into `x&y`.
-    ///
-    /// `literal` is false for text the document spelled out, as CDATA or a
-    /// reference. Its whitespace was written on purpose and is kept, even at
-    /// the edges.
-    fn set_trimmed_value(&mut self, text: &[u8], literal: bool) {
-        let (content, trailing) = if literal {
-            let text = if self.current_value.is_empty() {
-                text.trim_ascii_start()
-            } else {
-                text
-            };
-            text.split_at(text.trim_ascii_end().len())
-        } else {
-            (text, &[][..])
-        };
-
-        if !content.is_empty() {
-            if !self.held_whitespace.is_empty() {
-                // Taken and handed back, so the buffer keeps its allocation.
-                let mut held = std::mem::take(&mut self.held_whitespace);
-                self.set_current_value(&held);
-                held.clear();
-                self.held_whitespace = held;
-            }
-            self.set_current_value(content);
-        } else if !literal {
-            // An empty CDATA section is a value; blank text is not, so that
-            // `<v> </v><v>2</v>` stays legal.
-            self.set_current_value(content);
-        }
-
-        // Held whitespace is no part of the value yet, so it must not trip
-        // `max_value_bytes`. It is still bounded by it: once past the cap,
-        // putting it back would be refused whatever its exact length.
-        if self.held_whitespace.len() <= self.max_value_bytes {
-            self.held_whitespace.extend_from_slice(trailing);
-        }
-    }
-
-    /// Appends the currently accumulated value to the Arrow array builder,
-    /// performing type conversion and handling nulls.
-    fn append_current_value(&mut self) -> Result<()> {
-        if self.value_too_large {
-            return Err(self.value_too_large_error());
-        }
-        let value = self.current_value.as_slice();
-        let has_value = self.has_value;
-        let present = self.present;
-        let has_transform = self.has_transform;
-        let fc = &self.meta;
-
-        match &mut self.array_builder {
-            TypedArrayBuilder::Utf8(b) => {
-                // A present element with no text is the empty string, not a
-                // null: only an *absent* element (or attribute) is missing.
-                // `value` is then empty, so the arm below appends `""`.
-                if has_value || present {
-                    // UTF-8 is validated exactly once per row per Utf8 field
-                    // (here), rather than once per text event in the hot loop.
-                    // Numeric/boolean fields never pay this cost.
-                    let s = std::str::from_utf8(value)?;
-                    b.append_value(s);
-                } else if fc.nullable {
-                    b.append_null();
-                } else {
-                    b.append_value("");
-                }
-            }
-            TypedArrayBuilder::Int8(b) => append_int!(b, value, has_value, fc, i8, "i8"),
-            TypedArrayBuilder::UInt8(b) => append_int!(b, value, has_value, fc, u8, "u8"),
-            TypedArrayBuilder::Int16(b) => append_int!(b, value, has_value, fc, i16, "i16"),
-            TypedArrayBuilder::UInt16(b) => append_int!(b, value, has_value, fc, u16, "u16"),
-            TypedArrayBuilder::Int32(b) => append_int!(b, value, has_value, fc, i32, "i32"),
-            TypedArrayBuilder::UInt32(b) => append_int!(b, value, has_value, fc, u32, "u32"),
-            TypedArrayBuilder::Int64(b) => append_int!(b, value, has_value, fc, i64, "i64"),
-            TypedArrayBuilder::UInt64(b) => append_int!(b, value, has_value, fc, u64, "u64"),
-            TypedArrayBuilder::Float32(b) => {
-                append_float!(b, value, has_value, fc, has_transform, f32, "f32")
-            }
-            TypedArrayBuilder::Float64(b) => {
-                append_float!(b, value, has_value, fc, has_transform, f64, "f64")
-            }
-            TypedArrayBuilder::Boolean(b) => {
-                if has_value {
-                    match parse_boolean_token(value) {
-                        Ok(Some(val)) => b.append_value(val),
-                        Ok(None) if fc.nullable => b.append_null(),
-                        Ok(None) => {
-                            return Err(Error::MissingRequiredField {
-                                field: Arc::from(fc.name.as_str()),
-                                path: Arc::from(fc.xml_path.as_str()),
-                                location: Box::default(),
-                            });
-                        }
-                        Err(()) => {
-                            return Err(Error::ParseError {
-                                field: Arc::from(fc.name.as_str()),
-                                path: Arc::from(fc.xml_path.as_str()),
-                                value: String::from_utf8_lossy(value).into_owned(),
-                                kind: ParseKind::InvalidBoolean,
-                                location: Box::default(),
-                            });
-                        }
-                    }
-                } else if fc.nullable {
-                    b.append_null();
-                } else {
-                    return Err(Error::MissingRequiredField {
-                        field: Arc::from(fc.name.as_str()),
-                        path: Arc::from(fc.xml_path.as_str()),
-                        location: Box::default(),
-                    });
-                }
-            }
-        }
-        Ok(())
-    }
-
-    /// Out of line and cold, like the converter's error constructors, so the
-    /// flag check above stays a bare branch in the per-row path.
-    #[cold]
-    #[inline(never)]
-    fn value_too_large_error(&self) -> Error {
-        Error::ValueTooLarge {
-            field: Arc::from(self.meta.name.as_str()),
-            path: Arc::from(self.meta.xml_path.as_str()),
-            limit: self.max_value_bytes,
-            location: Box::default(),
-        }
-    }
-
-    pub fn finish(&mut self) -> Arc<dyn Array> {
-        self.array_builder.finish()
-    }
-}
-
-// === Table-level batching ===
-// A TableBuilder owns per-field builders plus index builders for nested levels.
-// It finalizes rows into a RecordBatch in a single, ordered pass.
-
-/// The subset of a `TableConfig` that finalization needs.
-///
-/// `TableBuilder` used to hold a full `TableConfig` clone (including the
-/// `fields` vector, which is consumed once when constructing the per-field
-/// builders). Storing only the pieces used at `finish()` / error-reporting
-/// time keeps the builder narrower.
-struct TableMeta {
-    name: String,
-    xml_path: String,
-}
-
-impl TableMeta {
-    fn from_config(tc: &TableConfig) -> Self {
-        Self {
-            name: tc.name.clone(),
-            xml_path: tc.scope().to_string(),
-        }
-    }
-}
-
-/// Builds an Arrow `RecordBatch` for a single table defined in the configuration.
-///
-/// This struct manages the building of a single Arrow `RecordBatch` by collecting
-/// data for each field defined in the table's configuration. It also handles
-/// parent/child relationships between tables through index builders.
-struct TableBuilder {
-    /// The table's runtime-relevant metadata.
-    meta: TableMeta,
-    /// The table's output schema (index columns + value columns), precomputed
-    /// once in `Parser::new` and shared by every batch this builder emits —
-    /// streamed batches of one table must be schema-identical, and consumers
-    /// (e.g. `RecordBatchReader::schema`) rely on pointer-shared equality.
-    schema: Arc<Schema>,
-    // Builders for the parent row indices, used for representing nested tables.
-    index_builders: Vec<UInt32Builder>,
-    /// Builders for each field in the table, indexed by field position.
-    field_builders: Vec<FieldBuilder>,
-    /// The current row index for this table.
-    ///
-    /// This increments every time `save_row` is called. Critically, this value
-    /// is also read by any ACTIVE CHILD TABLES on the stack to populate their
-    /// parent index columns (the foreign keys defined in `levels`).
-    ///
-    /// NOT reset by `flush()`: it counts rows within the current table
-    /// *scope*, not within the current batch. Resetting it on flush would
-    /// corrupt the foreign keys of child rows finalized after the flush.
-    row_index: usize,
-    /// Rows finalized into the array builders since the last `flush()`.
-    /// Always 0 for structural tables (empty `fields`), which never emit.
-    rows_in_batch: usize,
-    /// Raw field-value bytes accumulated since the last `flush()`, summed
-    /// across all of a table's fields (one add per field per row). This is a
-    /// cheap *approximation* of the batch's heap footprint, not an exact
-    /// accounting: it counts only the raw value bytes, ignoring the fixed
-    /// per-row overhead every column carries regardless of value size (Arrow
-    /// offset buffers, validity bitmaps, the fixed-width value and `<level>`
-    /// FK columns). It therefore under-counts total builder memory for rows
-    /// whose values are short, empty, or null — so `max_rows_per_batch`, not
-    /// the byte budget, is the true bound on builder memory. Its purpose is
-    /// narrower: capping accumulated Utf8 bytes so a `StringBuilder`'s
-    /// i32-offset 2 GiB ceiling is not reached across many normal rows (see
-    /// `MAX_BATCH_BYTES_CEILING`).
-    bytes_in_batch: usize,
-}
-
-impl TableBuilder {
-    fn new(table_config: &TableConfig, schema: Arc<Schema>, max_value_bytes: usize) -> Self {
-        let mut index_builders = Vec::with_capacity(table_config.levels.len());
-        index_builders.resize_with(table_config.levels.len(), UInt32Builder::default);
-        let mut field_builders = Vec::with_capacity(table_config.fields.len());
-        for field_config in &table_config.fields {
-            field_builders.push(FieldBuilder::new(field_config, max_value_bytes));
-        }
-        Self {
-            meta: TableMeta::from_config(table_config),
-            schema,
-            index_builders,
-            field_builders,
-            row_index: 0,
-            rows_in_batch: 0,
-            bytes_in_batch: 0,
-        }
-    }
-
-    fn end_row(&mut self, indices: &[u32]) -> Result<()> {
-        // Append the current row's data to the arrays
-        self.save_row(indices)?;
-        for field_builder in &mut self.field_builders {
-            field_builder.has_value = false;
-            field_builder.present = false;
-            field_builder.current_value.clear();
-            // Per-row, like the two above. Exceeding the value cap is fatal
-            // today, so the parse never reaches another row and leaving this
-            // set would be invisible — but only until a value policy makes it
-            // recoverable, at which point one oversized value would reject
-            // every later row of the field.
-            field_builder.value_too_large = false;
-            field_builder.held_whitespace.clear();
-        }
-        Ok(())
-    }
-
-    /// Sets a field value by field index.
-    #[inline]
-    fn set_field_value_by_index(&mut self, field_idx: usize, value: &[u8]) {
-        if let Some(field_builder) = self.field_builders.get_mut(field_idx) {
-            field_builder.set_current_value(value);
-        }
-    }
-
-    fn save_row(&mut self, indices: &[u32]) -> Result<()> {
-        // Structural tables (empty `fields`) exist only to feed their
-        // `row_index` counter to child tables; they are skipped by every
-        // emission path. Appending their index values would grow builders
-        // nobody ever reads — under streaming, where all *output* tables
-        // flush periodically, that would be the one unbounded allocation.
-        // Only the `row_index` advance below is observable for them.
-        if !self.field_builders.is_empty() {
-            // 1. Write the parent foreign keys.
-            // The `indices` slice contains the row_index of each ancestor table,
-            // in order of hierarchy. These align 1:1 with the `levels` defined
-            // in this table's configuration.
-            for (index, index_builder) in indices.iter().zip(&mut self.index_builders) {
-                index_builder.append_value(*index);
-            }
-
-            // 2. Write the actual field values for this table.
-            let mut row_bytes = 0usize;
-            for field_builder in &mut self.field_builders {
-                row_bytes += field_builder.current_value.len();
-                // The closure only runs on the error path; the happy path
-                // stays a plain `Ok` check.
-                field_builder
-                    .append_current_value()
-                    .map_err(|e| e.with_row(self.row_index))?;
-            }
-
-            self.rows_in_batch += 1;
-            self.bytes_in_batch = self.bytes_in_batch.saturating_add(row_bytes);
-        }
-
-        // 3. Advance this table's primary key.
-        self.row_index += 1;
-        Ok(())
-    }
-
-    /// Re-sizes every builder for a batch like the one just emitted.
-    ///
-    /// The row count is the batch that just went out; the byte budget is split
-    /// evenly across the fields, which is crude but bounded — over-reserving a
-    /// short column costs a few unused bytes, while under-reserving costs a
-    /// reallocation. Nothing here changes what is produced, only how many times
-    /// the buffers are grown to produce it.
-    fn reserve_for_next_batch(&mut self) {
-        let rows = self.rows_in_batch;
-        if rows == 0 {
-            return;
-        }
-        for index_builder in &mut self.index_builders {
-            *index_builder = UInt32Builder::with_capacity(rows);
-        }
-        let bytes_per_field = self.bytes_in_batch / self.field_builders.len().max(1);
-        for field_builder in &mut self.field_builders {
-            field_builder
-                .array_builder
-                .reset_with_capacity(rows, bytes_per_field);
-        }
-    }
-
-    /// Finishes the accumulated rows into a `RecordBatch` and resets the
-    /// array builders (Arrow's `finish()` contract) so accumulation can
-    /// continue into the next batch. `row_index` is deliberately untouched —
-    /// see its field doc; flushing is *value-transparent*: concatenating all
-    /// batches a table emits yields exactly the single batch a non-streaming
-    /// parse would have produced.
-    fn flush(&mut self, reserve_next: bool) -> Result<RecordBatch> {
-        let num_arrays = self.field_builders.len() + self.index_builders.len();
-        let mut arrays: Vec<Arc<dyn Array>> = Vec::with_capacity(num_arrays);
-        for index_builder in &mut self.index_builders {
-            arrays.push(Arc::new(index_builder.finish()));
-        }
-        for field_builder in &mut self.field_builders {
-            arrays.push(field_builder.finish());
-        }
-        // Size the next batch from the one just emitted, before the counters
-        // that describe it are cleared. Only worth doing when another batch is
-        // actually coming: the collect-everything path flushes once, at the end,
-        // where reserving would allocate for rows that will never arrive.
-        if reserve_next {
-            self.reserve_for_next_batch();
-        }
-        self.rows_in_batch = 0;
-        self.bytes_in_batch = 0;
-        Ok(
-            RecordBatch::try_new(self.schema.clone(), arrays).map_err(|e| {
-                arrow::error::ArrowError::InvalidArgumentError(format!(
-                    "Failed to create RecordBatch for table with name {} and XML path {}: {}",
-                    self.meta.name, self.meta.xml_path, e
-                ))
-            })?,
-        )
-    }
-}
-
-/// Entry on the table stack tracking active tables during parsing.
-#[derive(Debug, Clone)]
-struct TableStackEntry {
-    /// The table index in the `table_builders` array.
-    table_idx: usize,
-    /// The node ID in the path registry.
-    node_id: PathNodeId,
-}
-
-/// Converts parsed XML events into Arrow `RecordBatch`es — the mutable,
-/// per-parse half of the conversion.
-///
-/// Everything here holds parse-specific state (the Arrow builders that
-/// accumulate values, the active table stack, scratch buffers) and so must be
-/// reconstructed for every document. The immutable, *reusable* half — the
-/// validated config and compiled `PathRegistry` — lives in [`Parser`], which
-/// this borrows from. Splitting the two is what lets a single `Parser` parse
-/// many documents without rebuilding the path trie each time (see [`Parser`]).
-struct XmlToArrowConverter {
-    /// Table builders for each table defined in the configuration, indexed by position.
-    table_builders: Vec<TableBuilder>,
-    /// Stack of active tables representing the current nesting level.
-    builder_stack: Vec<TableStackEntry>,
-    /// The compiled state this parse runs against, shared with the `Parser`
-    /// rather than borrowed from it. Holding an `Arc` (one pointer, like the
-    /// reference it replaces) is what lets a stream own its parser; reads go
-    /// through `self.compiled.registry` and cost the same load as before.
-    compiled: Arc<Compiled>,
-    /// Reusable buffer for collecting parent row indices, avoiding per-row allocation.
-    parent_indices_buffer: Vec<u32>,
-    /// Mirror of `ParserOptions::validate_attributes`. When `false`, the
-    /// attribute iterator skips quick-xml's per-element duplicate-key check
-    /// (and its backing allocation). Cached here so `parse_attributes` reads
-    /// a plain `bool` rather than re-deriving it from the config each call.
-    validate_attributes: bool,
-    /// Mirror of `ParserOptions::strip_namespaces`. When `true`, element and
-    /// attribute names are resolved via `local_name()` (stripping any `ns:`
-    /// prefix); when `false`, the raw qualified `name()` is used, skipping the
-    /// per-name `:` scan. Cached here so the hot path reads a plain `bool`.
-    strip_namespaces: bool,
-    /// Mirror of `ParserOptions::trim_text`, read once per captured piece of
-    /// element text.
-    trim_text: bool,
-    /// Per-batch flush thresholds (rows / raw value bytes). The
-    /// collect-everything entry points pass `usize::MAX` for both; the row
-    /// threshold stays there, so its per-row comparison is an always-false,
-    /// perfectly predicted branch. The byte threshold is clamped down to
-    /// `MAX_BATCH_BYTES_CEILING` even for them, so a collect parse of a table
-    /// accumulating more than ~1 GiB of value bytes *can* trip it — see
-    /// `pending_flush` for why that is inert rather than wrong.
-    max_rows_per_batch: usize,
-    max_bytes_per_batch: usize,
-    /// Mirror of `ParserOptions::error_on_unmatched_fields`, read once when
-    /// the document ends.
-    error_on_unmatched_fields: bool,
-    /// Mirror of `ParserOptions::allow_truncated_input`; read once per parse,
-    /// on the `Event::Eof` arm.
-    allow_truncated_input: bool,
-    /// Set by `end_current_row` when the just-finalized row pushed its table
-    /// over a batch threshold. The streaming loop takes it and flushes that
-    /// table.
-    ///
-    /// The collect loops never *read* it, so on those paths this is inert
-    /// bookkeeping rather than a missed flush: `finish()` emits every table
-    /// whole regardless of what was signalled here.
-    ///
-    /// A single slot suffices because at most one table can become pending per
-    /// event — each event finalizes at most one row. That invariant is checked
-    /// by the `debug_assert!` at the assignment site; were it ever broken, a
-    /// pending flush would be silently dropped and the batch would grow past
-    /// its threshold unnoticed.
-    pending_flush: Option<usize>,
-}
-
-/// Upper bound applied to `max_bytes_per_batch`.
-///
-/// A `StringBuilder` addresses its value buffer with i32 offsets, so a single
-/// Utf8 column cannot hold more than `i32::MAX` bytes. Overflowing that limit
-/// *panics* inside Arrow (`byte array offset overflow`) rather than raising a
-/// recoverable error, so the budget must stay clear of it. Since
-/// `bytes_in_batch` sums every field, holding the whole budget below this
-/// ceiling keeps each individual Utf8 column under the offset limit.
-///
-/// The ceiling is deliberately *half* the addressable range rather than
-/// `i32::MAX` itself, because the budget is only consulted at row boundaries —
-/// after `save_row` has already appended the row. Accumulated bytes can
-/// therefore reach `max_bytes_per_batch - 1 + <the final row's bytes>`, and a
-/// ceiling of exactly `i32::MAX` would let that last row overflow the column
-/// as it is appended, before any flush check could fire. Reserving the upper
-/// half as headroom makes the guard hold for every row up to ~1 GiB — orders
-/// of magnitude beyond any "normal row", which is the case the byte budget
-/// exists to bound.
-///
-/// What no ceiling can rescue is a single row whose own values exceed that
-/// headroom (most plainly: one ≥ 1 GiB value). Such a row overflows the column
-/// while being appended, on the streaming and non-streaming paths alike.
-const MAX_BATCH_BYTES_CEILING: usize = (i32::MAX / 2) as usize;
-
-impl XmlToArrowConverter {
-    /// Builds the fresh per-parse state from an already-compiled [`Parser`].
-    ///
-    /// This is the only work that *must* happen on every document: allocating
-    /// the Arrow builders that will hold the parsed values. The expensive setup
-    /// (config validation, path-trie construction, schema construction) was
-    /// already done once in [`Parser::new`], so this stays cheap even for tiny
-    /// documents.
-    ///
-    /// The row threshold is clamped to at least 1 so a zero value can never
-    /// emit empty batches (a yielded batch always has ≥ 1 row). The byte
-    /// threshold is likewise clamped into `1..=MAX_BATCH_BYTES_CEILING`, so a
-    /// caller cannot raise it past the point where accumulated Utf8 bytes would
-    /// overflow a `StringBuilder`'s i32 offsets.
-    fn new(parser: &Parser, max_rows_per_batch: usize, max_bytes_per_batch: usize) -> Self {
-        let config = &parser.inner.config;
-        let max_value_bytes = config.parser_options.max_value_bytes.unwrap_or(usize::MAX);
-        let mut table_builders = Vec::with_capacity(config.tables.len());
-        for (table_config, schema) in config.tables.iter().zip(&parser.inner.table_schemas) {
-            table_builders.push(TableBuilder::new(
-                table_config,
-                schema.clone(),
-                max_value_bytes,
-            ));
-        }
-
-        let mut converter = Self {
-            table_builders,
-            builder_stack: Vec::new(),
-            compiled: Arc::clone(&parser.inner),
-            parent_indices_buffer: Vec::new(),
-            validate_attributes: config.parser_options.validate_attributes,
-            error_on_unmatched_fields: config.parser_options.error_on_unmatched_fields,
-            allow_truncated_input: config.parser_options.allow_truncated_input,
-            strip_namespaces: config.parser_options.strip_namespaces,
-            trim_text: parser.inner.config.parser_options.trim_text,
-            max_rows_per_batch: max_rows_per_batch.max(1),
-            max_bytes_per_batch: max_bytes_per_batch.clamp(1, MAX_BATCH_BYTES_CEILING),
-            pending_flush: None,
-        };
-
-        // Start the root-level table (xml_path: /) if it exists AND has fields
-        // defined. We only start it if it has fields, because adding it to the
-        // builder_stack would affect parent_row_indices for all nested tables,
-        // breaking their level indexing. Tables with xml_path: / and no fields
-        // are just used for hierarchy purposes and don't need to be on the stack.
-        if let Some(table_idx) = parser.inner.registry.get_table_index(PathNodeId::ROOT)
-            && !converter.table_builders[table_idx]
-                .field_builders
-                .is_empty()
-        {
-            converter.start_table(table_idx, PathNodeId::ROOT);
-        }
-        converter
-    }
-
-    /// Sets a field value for the current table using path node information.
-    #[inline]
-    pub fn set_field_value_for_node(&mut self, node_id: PathNodeId, value: &[u8]) {
-        let info = self.compiled.registry.get_node_info(node_id);
-        if info.field_indices.is_empty() {
-            return;
-        }
-
-        // Get the current table index from the stack
-        if let Some(current_entry) = self.builder_stack.last() {
-            let current_table_idx = current_entry.table_idx;
-
-            // Find matching field indices for the current table
-            for &(table_idx, field_idx) in &info.field_indices {
-                if table_idx == current_table_idx {
-                    self.table_builders[table_idx].set_field_value_by_index(field_idx, value);
-                }
-            }
-        }
-    }
-
-    /// Adds a piece of element text to the fields listening at `node_id`,
-    /// applying `ParserOptions::trim_text`. Attributes, which the option never
-    /// covers, go to `set_field_value_for_node` directly.
-    #[inline]
-    fn add_element_text(&mut self, node_id: PathNodeId, text: &[u8], literal: bool) {
-        if self.trim_text {
-            self.add_trimmed_element_text(node_id, text, literal);
-        } else {
-            self.set_field_value_for_node(node_id, text);
-        }
-    }
-
-    /// The `trim_text` half of `add_element_text`. Out of line so that the
-    /// option costs `handle_event` one predictable branch and no code size.
-    #[inline(never)]
-    fn add_trimmed_element_text(&mut self, node_id: PathNodeId, text: &[u8], literal: bool) {
-        let Some(current_entry) = self.builder_stack.last() else {
-            return;
-        };
-        let info = self.compiled.registry.get_node_info(node_id);
-        for &(table_idx, field_idx) in &info.field_indices {
-            if table_idx == current_entry.table_idx {
-                self.table_builders[table_idx].field_builders[field_idx]
-                    .set_trimmed_value(text, literal);
-            }
-        }
-    }
-
-    /// Records that a field's element was entered, rejecting a repeated
-    /// occurrence within one row.
-    ///
-    /// Called from the `Start`/`Empty` arms when the *entered* node carries
-    /// field mappings (`info` is the `PathNodeInfo` those arms already hold,
-    /// so this adds no registry lookup). Takes the two converter fields it
-    /// touches rather than `&mut self`, because `info` is borrowed from
-    /// `compiled`: the disjoint borrows let the arms pass it straight through.
-    ///
-    /// Two jobs share the one loop over the node's fields:
-    ///
-    /// - **Repeat guard.** If a matching field of the current table already
-    ///   accumulated a value in this row, the element is appearing a second
-    ///   time — historically the raw bytes were silently concatenated
-    ///   ("1" + "2" → 12 for an Int32), fabricating values that never appeared
-    ///   in the document; now it is a `ParseError`. Value-less occurrences
-    ///   (`<v/><v>2</v>`) pass: nothing was captured, so the rule is "at most
-    ///   one value-bearing occurrence per row". Duplicate *attributes*
-    ///   (reachable with `validate_attributes: false`) are intentionally
-    ///   exempt — attribute pseudo-nodes are entered inside
-    ///   `parse_attributes`, which does not run this check, preserving the
-    ///   documented concatenation behavior for trusted input.
-    /// - **Presence.** Marks the field `present`, so an element with no text
-    ///   (`<v></v>`, `<v/>`) yields `""` for a `Utf8` field instead of the
-    ///   null reserved for an absent element, and counts as matched for
-    ///   `error_on_unmatched_fields` — the element proves the path is right.
-    ///   Both are stores into the cache line the `has_value` load just read.
-    #[inline]
-    fn enter_field_element(
-        table_builders: &mut [TableBuilder],
-        builder_stack: &[TableStackEntry],
-        info: &PathNodeInfo,
-    ) -> Result<()> {
-        if let Some(current_entry) = builder_stack.last() {
-            let current_table_idx = current_entry.table_idx;
-            for &(table_idx, field_idx) in &info.field_indices {
-                if table_idx == current_table_idx {
-                    let field_builder = &mut table_builders[table_idx].field_builders[field_idx];
-                    if field_builder.has_value {
-                        return Err(Self::duplicate_value_error(
-                            &table_builders[table_idx],
-                            field_idx,
-                        ));
-                    }
-                    field_builder.present = true;
-                    field_builder.ever_matched = true;
-                }
-            }
-        }
-        Ok(())
-    }
-
-    /// Builds the `RowIndexOverflow` error for `end_current_row`. Out of
-    /// line and cold, like `duplicate_value_error`, so the checked cast in
-    /// the per-row path stays a bare compare.
-    #[cold]
-    #[inline(never)]
-    fn row_index_overflow_error(&self, table_idx: usize) -> Error {
-        Error::RowIndexOverflow {
-            table: Arc::from(self.table_builders[table_idx].meta.name.as_str()),
-        }
-    }
-
-    /// Builds the `DuplicateValue` error for `enter_field_element`.
-    /// Out of line and cold so the check above stays a bare `has_value`
-    /// branch in the per-element hot path; the allocations here only run
-    /// when the parse is already failing.
-    #[cold]
-    #[inline(never)]
-    fn duplicate_value_error(table_builder: &TableBuilder, field_idx: usize) -> Error {
-        let field_builder = &table_builder.field_builders[field_idx];
-        Error::ParseError {
-            field: Arc::from(field_builder.meta.name.as_str()),
-            path: Arc::from(field_builder.meta.xml_path.as_str()),
-            value: String::from_utf8_lossy(&field_builder.current_value).into_owned(),
-            kind: ParseKind::DuplicateValue,
-            // Raised mid-row, so `save_row`'s annotation never sees it: the
-            // in-progress row will occupy the table's current counter.
-            location: Box::new(ErrorLocation {
-                row: Some(table_builder.row_index),
-                position: None,
-            }),
-        }
-    }
-
-    /// Returns the metadata of the first field of the *current* table mapped
-    /// to `node_id`, or `None` when a value at this node would not be
-    /// captured. Used by the entity-reference handler to decide whether an
-    /// unresolvable reference is an error (it would corrupt a field value)
-    /// or ignorable (nothing is listening at this node).
-    fn active_field_meta(&self, node_id: PathNodeId) -> Option<(&FieldMeta, usize)> {
-        let info = self.compiled.registry.get_node_info(node_id);
-        let current_table_idx = self.builder_stack.last()?.table_idx;
-        info.field_indices
-            .iter()
-            .find(|(table_idx, _)| *table_idx == current_table_idx)
-            .map(|&(table_idx, field_idx)| {
-                let table_builder = &self.table_builders[table_idx];
-                (
-                    &table_builder.field_builders[field_idx].meta,
-                    table_builder.row_index,
-                )
-            })
-    }
-
-    fn end_current_row(&mut self) -> Result<()> {
-        // Collect parent indices into reusable buffer to avoid per-row allocation.
-        self.parent_indices_buffer.clear();
-        for entry in &self.builder_stack {
-            // Skip the root table (xml_path: /) when collecting parent indices.
-            // The root table is special - it represents the document root and shouldn't
-            // contribute to parent indices for child tables.
-            if entry.node_id == PathNodeId::ROOT {
-                continue;
-            }
-            // Checked, not `as`: the streaming entry points removed the
-            // memory ceiling that used to make >u32::MAX rows per scope
-            // unreachable, and a wrapped foreign key would silently link
-            // child rows to the wrong parents. The happy path is a single
-            // predictable compare per ancestor.
-            let row_index = self.table_builders[entry.table_idx].row_index;
-            let Ok(index) = u32::try_from(row_index) else {
-                return Err(self.row_index_overflow_error(entry.table_idx));
-            };
-            self.parent_indices_buffer.push(index);
-        }
-        if let Some(entry) = self.builder_stack.last() {
-            let table_idx = entry.table_idx;
-            let table = &mut self.table_builders[table_idx];
-            table.end_row(&self.parent_indices_buffer)?;
-            // Batch-threshold check, on the only path where a row finalizes.
-            // Structural tables keep `rows_in_batch == 0`, so they can never
-            // trip this even with tiny thresholds.
-            if table.rows_in_batch >= self.max_rows_per_batch
-                || table.bytes_in_batch >= self.max_bytes_per_batch
-            {
-                // The single slot relies on the streaming loop draining it
-                // after every event, which holds only because an event
-                // finalizes at most one row. Overwriting an unread signal
-                // would drop a flush silently — no error, no failing test,
-                // just a batch growing past its bound. Cost-free in release.
-                debug_assert!(
-                    self.pending_flush.is_none(),
-                    "pending flush for table {:?} overwritten by table {table_idx} — \
-                     more than one row finalized in a single event",
-                    self.pending_flush
-                );
-                self.pending_flush = Some(table_idx);
-            }
-        }
-        Ok(())
-    }
-
-    /// Pushes a new table scope onto the builder stack.
-    ///
-    /// `table_idx` is taken as a parameter (rather than re-derived from
-    /// `node_id` via `registry.get_table_index`) because every hot-path
-    /// caller already has the index in hand from the same `PathNodeInfo`
-    /// read that decided this node was a table boundary. Avoiding the
-    /// re-lookup keeps the per-Start path to a single `node_info[]` access.
-    fn start_table(&mut self, table_idx: usize, node_id: PathNodeId) {
-        self.builder_stack
-            .push(TableStackEntry { table_idx, node_id });
-        self.table_builders[table_idx].row_index = 0;
-    }
-
-    fn end_table(&mut self) {
-        self.builder_stack.pop();
-    }
-
-    /// Reports every configured field that captured nothing anywhere in the
-    /// document, when `error_on_unmatched_fields` is enabled.
-    ///
-    /// All offenders are collected in one pass so a broken config is fixed in
-    /// one round trip rather than one field per run. Structural tables have no
-    /// field builders and so contribute nothing.
-    fn unmatched_fields_error(&self) -> Option<Error> {
-        if !self.error_on_unmatched_fields {
-            return None;
-        }
-        let fields: Vec<UnmatchedField> = self
-            .table_builders
-            .iter()
-            .flat_map(|table_builder| {
-                table_builder
-                    .field_builders
-                    .iter()
-                    .filter(|field_builder| !field_builder.ever_matched)
-                    .map(|field_builder| UnmatchedField {
-                        table: table_builder.meta.name.clone(),
-                        field: field_builder.meta.name.clone(),
-                        xml_path: field_builder.meta.xml_path.clone(),
-                    })
-            })
-            .collect();
-        (!fields.is_empty()).then_some(Error::UnmatchedFields {
-            fields,
-            stop_paths_configured: !self.compiled.config.parser_options.stop_at_paths.is_empty(),
-        })
-    }
-
-    fn finish(mut self) -> Result<IndexMap<String, arrow::record_batch::RecordBatch>> {
-        // Reporting a broken config beats handing back batches with silently
-        // empty columns, so the sweep runs before anything is assembled.
-        if let Some(error) = self.unmatched_fields_error() {
-            return Err(error);
-        }
-        let mut record_batches = IndexMap::new();
-        for table_builder in &mut self.table_builders {
-            if !table_builder.field_builders.is_empty() {
-                let record_batch = table_builder.flush(false)?;
-                record_batches.insert(table_builder.meta.name.clone(), record_batch);
-            }
-        }
-        Ok(record_batches)
-    }
-}
+use crate::lower_v1;
+use crate::plan::Plan;
 
 /// A reusable, pre-compiled parser for a single [`Config`].
 ///
 /// Constructing a `Parser` does the *one-time* setup work — validating the
 /// config and compiling every configured XML path into an integer-indexed
-/// `PathRegistry` trie. That work is fixed cost (independent of document size)
+/// tree. That work is fixed cost (independent of document size)
 /// and, on a small document, can dominate the total parse time. Holding a
 /// `Parser` lets you pay it **once** and then parse many documents through the
 /// same compiled state — the intended pattern when processing a stream or
@@ -1205,51 +70,18 @@ pub struct Parser {
 /// Everything `Parser::new` computes once: immutable, `Sync`, and shared by
 /// every parse the parser serves.
 struct Compiled {
-    /// Owned copy of the configuration, retained so each parse can rebuild its
-    /// fresh `TableBuilder`s and re-apply the reader options.
+    /// Kept for [`Parser::warnings`], which is about the config as written.
     config: Config,
-    /// The compiled path trie — the expensive artifact this type exists to reuse.
-    registry: PathRegistry,
-    /// Whether any configured field maps to an attribute. Cached so the hot
-    /// path can pick the attribute-free event loop without re-scanning config.
-    needs_attrs: bool,
-    /// Per-table output schemas (index columns + value columns), aligned with
-    /// `config.tables`. Computed once here so every batch a table emits —
-    /// streamed or collected — shares one `Arc<Schema>`, and so
-    /// [`Parser::schema`] can serve consumers (IPC writers, DataFusion
-    /// registration) before any document is parsed.
-    table_schemas: Vec<Arc<Schema>>,
-    /// Table names as shared strings, aligned with `config.tables`. Streamed
-    /// [`TableBatch`]es carry a clone; `Arc<str>` keeps that per-batch cost
-    /// to a refcount bump.
-    table_names: Vec<Arc<str>>,
+    plan: Arc<Plan>,
 }
 
 impl Clone for Parser {
-    /// A refcount bump — the compiled trie and schemas are shared, never copied.
+    /// A refcount bump — the compiled plan is shared, never copied.
     fn clone(&self) -> Self {
         Self {
             inner: Arc::clone(&self.inner),
         }
     }
-}
-
-/// Builds a table's output schema exactly as its batches are laid out:
-/// one non-nullable `UInt32` index column per `levels` entry (named
-/// `<level>`), followed by the configured fields in order.
-fn build_table_schema(table_config: &TableConfig) -> Schema {
-    let mut fields = Vec::with_capacity(table_config.levels.len() + table_config.fields.len());
-    for level in &table_config.levels {
-        fields.push(Field::new(format!("<{level}>"), DataType::UInt32, false));
-    }
-    for fc in &table_config.fields {
-        fields.push(Field::new(
-            &fc.name,
-            fc.data_type.as_arrow_type(),
-            fc.nullable,
-        ));
-    }
-    Schema::new(fields)
 }
 
 impl Parser {
@@ -1260,31 +92,12 @@ impl Parser {
     /// Returns an error if configuration validation fails (e.g. an unsupported
     /// scale/offset on a non-numeric field).
     pub fn new(config: &Config) -> Result<Self> {
-        // Validate field configurations early to catch unsupported scale/offset.
+        // Lowering relies on what validation established.
         config.validate()?;
-
-        // Build the path registry for efficient lookups — the work we want to
-        // amortize across every document parsed through this `Parser`.
-        let registry = PathRegistry::from_config(config);
-
-        let table_schemas = config
-            .tables
-            .iter()
-            .map(|tc| Arc::new(build_table_schema(tc)))
-            .collect();
-        let table_names = config
-            .tables
-            .iter()
-            .map(|tc| Arc::from(tc.name.as_str()))
-            .collect();
-
         Ok(Self {
             inner: Arc::new(Compiled {
                 config: config.clone(),
-                registry,
-                needs_attrs: config.requires_attribute_parsing(),
-                table_schemas,
-                table_names,
+                plan: Arc::new(lower_v1::lower(config)),
             }),
         })
     }
@@ -1334,12 +147,10 @@ impl Parser {
     /// (empty `fields`), which never appear in any output.
     #[must_use]
     pub fn schema(&self, table: &str) -> Option<SchemaRef> {
-        self.inner
-            .config
-            .tables
-            .iter()
-            .position(|tc| tc.name == table && !tc.fields.is_empty())
-            .map(|idx| self.inner.table_schemas[idx].clone())
+        let mut tables = self.inner.plan.tables.iter();
+        tables
+            .find(|tp| &*tp.name == table && !tp.is_structural())
+            .map(|tp| tp.schema.clone())
     }
 
     /// Returns the schema of the config's unique output table — the table
@@ -1355,7 +166,7 @@ impl Parser {
     /// Returns [`Error::InvalidConfig`] when the config does not have exactly
     /// one table with fields, exactly like [`Parser::parse_single_table`].
     pub fn single_table_schema(&self) -> Result<SchemaRef> {
-        Ok(self.inner.table_schemas[self.single_output_table_index()?].clone())
+        self.single_output_table_schema()
     }
 
     /// Parses XML from a streaming reader (e.g. a `File`) into Arrow batches.
@@ -1370,12 +181,11 @@ impl Parser {
     pub fn parse(&self, reader: impl BufRead) -> Result<IndexMap<String, RecordBatch>> {
         let mut reader = Reader::from_reader(reader);
         self.configure_reader(&mut reader);
-        let needs_attrs = self.inner.needs_attrs;
-        self.run_parse(&mut reader, |r, t, c| {
-            if needs_attrs {
-                process_xml_events::<_, true>(r, t, c)
+        self.run_parse(&mut reader, |reader, engine| {
+            if self.inner.plan.options.reads_attributes {
+                process_xml_events::<_, true>(reader, engine)
             } else {
-                process_xml_events::<_, false>(r, t, c)
+                process_xml_events::<_, false>(reader, engine)
             }
         })
     }
@@ -1389,12 +199,11 @@ impl Parser {
     pub fn parse_slice(&self, xml: &[u8]) -> Result<IndexMap<String, RecordBatch>> {
         let mut reader = Reader::from_reader(xml);
         self.configure_reader(&mut reader);
-        let needs_attrs = self.inner.needs_attrs;
-        self.run_parse(&mut reader, |r, t, c| {
-            if needs_attrs {
-                process_xml_events_slice::<true>(r, t, c)
+        self.run_parse(&mut reader, |reader, engine| {
+            if self.inner.plan.options.reads_attributes {
+                process_xml_events_slice::<true>(reader, engine)
             } else {
-                process_xml_events_slice::<false>(r, t, c)
+                process_xml_events_slice::<false>(reader, engine)
             }
         })
     }
@@ -1550,8 +359,7 @@ impl Parser {
         reader: R,
         options: BatchOptions,
     ) -> Result<SingleTableReader<'static, ReaderSource<R>>> {
-        let table_idx = self.single_output_table_index()?;
-        let schema = self.inner.table_schemas[table_idx].clone();
+        let schema = self.single_output_table_schema()?;
         Ok(SingleTableReader {
             schema,
             stream: self.into_batches(reader, options),
@@ -1602,9 +410,8 @@ impl Parser {
         reader: R,
         options: BatchOptions,
     ) -> Result<SingleTableReader<'_, ReaderSource<R>>> {
-        let table_idx = self.single_output_table_index()?;
         Ok(SingleTableReader {
-            schema: self.inner.table_schemas[table_idx].clone(),
+            schema: self.single_output_table_schema()?,
             stream: self.parse_batches(reader, options),
         })
     }
@@ -1621,27 +428,20 @@ impl Parser {
         xml: &'a [u8],
         options: BatchOptions,
     ) -> Result<SingleTableReader<'a, SliceSource<'a>>> {
-        let table_idx = self.single_output_table_index()?;
         Ok(SingleTableReader {
-            schema: self.inner.table_schemas[table_idx].clone(),
+            schema: self.single_output_table_schema()?,
             stream: self.parse_batches_slice(xml, options),
         })
     }
 
-    /// Index of the unique output table (non-empty `fields`), or the
+    /// Schema of the unique output table (non-empty `fields`), or the
     /// `SingleTableRequired` config error.
-    fn single_output_table_index(&self) -> Result<usize> {
-        let mut output_tables = self
-            .inner
-            .config
-            .tables
-            .iter()
-            .enumerate()
-            .filter(|(_, tc)| !tc.fields.is_empty())
-            .map(|(idx, _)| idx);
+    fn single_output_table_schema(&self) -> Result<SchemaRef> {
+        let tables = self.inner.plan.tables.iter();
+        let mut output_tables = tables.filter(|table| !table.is_structural());
         let first = output_tables.next();
         match (first, output_tables.next()) {
-            (Some(idx), None) => Ok(idx),
+            (Some(table), None) => Ok(table.schema.clone()),
             _ => Err(ConfigIssue::SingleTableRequired {
                 // Either no output table at all, or the two found plus
                 // whatever the iterator still holds.
@@ -1659,42 +459,27 @@ impl Parser {
     /// `ParserOptions::validate_closing_tags`.
     fn configure_reader<R>(&self, reader: &mut Reader<R>) {
         // `trim_text` is deliberately not passed on: the reader would trim each
-        // event, not each value (see `FieldBuilder::set_trimmed_value`).
+        // event, not each value (see `Column::push_trimmed`).
         let rc = reader.config_mut();
-        if !self.inner.config.parser_options.validate_closing_tags {
+        if !self.inner.plan.options.check_end_names {
             rc.check_end_names = false;
         }
     }
 
-    /// Shared parser driver used by both `parse` and `parse_slice`.
+    /// What `parse` and `parse_slice` share: everything but how events are read.
     ///
-    /// The two entry points differ only in how they obtain events from their
-    /// reader and whether attribute parsing is required; everything else —
-    /// building the fresh per-parse converter, root-table priming, and
-    /// finalization — is identical. Accepting the event loop as a closure lets
-    /// each caller stay specialized (buffered vs zero-copy, attrs on vs off)
-    /// without duplicating the surrounding orchestration.
-    fn run_parse<R, F>(
+    /// Taking the event loop as a closure keeps each of them compiled for its
+    /// own reader, with or without the code for attributes.
+    fn run_parse<R>(
         &self,
         reader: &mut Reader<R>,
-        run_events: F,
-    ) -> Result<IndexMap<String, RecordBatch>>
-    where
-        F: FnOnce(&mut Reader<R>, &mut PathTracker, &mut XmlToArrowConverter) -> Result<()>,
-    {
-        // usize::MAX thresholds: collect everything, never trigger a flush
-        // (root-table priming happens inside the converter constructor).
-        let mut xml_to_arrow_converter = XmlToArrowConverter::new(self, usize::MAX, usize::MAX);
-        let mut path_tracker = PathTracker::new(&self.inner.registry);
-
-        // The event loop aborts on the first error with the reader still
-        // parked at the failing event, so annotating the byte offset *here*,
-        // once per parse rather than per event, loses no precision and keeps
-        // position work entirely out of the loop.
-        run_events(reader, &mut path_tracker, &mut xml_to_arrow_converter)
-            .map_err(|e| e.with_position(reader.buffer_position()))?;
-
-        xml_to_arrow_converter.finish()
+        run_events: impl FnOnce(&mut Reader<R>, &mut Engine) -> Result<()>,
+    ) -> Result<IndexMap<String, RecordBatch>> {
+        let mut engine = Engine::new(Arc::clone(&self.inner.plan), usize::MAX, usize::MAX);
+        // The loop stops at the first error, with the reader still at the event
+        // that caused it. So the byte position can be added here, once.
+        run_events(reader, &mut engine).map_err(|e| e.with_position(reader.buffer_position()))?;
+        engine.finish()
     }
 }
 
@@ -1812,281 +597,49 @@ pub fn parse_xml_slice(xml: &[u8], config: &Config) -> Result<IndexMap<String, R
 // read/Break/buffer discipline around it is written three times — any change
 // to the loops below must be mirrored there, and vice versa.
 
-/// The result of processing a single XML event, telling the event loop
-/// whether to continue reading or stop (on EOF or a stop-path match).
+/// Tells the event loop whether to go on, or that the parse is done: at the end
+/// of the input, or after a stop path.
+#[derive(PartialEq, Eq)]
 enum LoopAction {
     Continue,
     Break,
 }
 
-/// Closes the currently entered element: pops its frame, pops the table scope
-/// it opened, finalizes a row if this element delimits one, and signals a break
-/// when it is a stop path.
+/// Passes one XML event on to the engine.
 ///
-/// Called by both `Event::End` and `Event::Empty` (which enters and closes in
-/// one event). Keeping the closing semantics in one place avoids drift between
-/// them.
-///
-/// Every decision here is a bit the frame has carried since `enter()` resolved
-/// it, so closing an element touches neither the registry nor the parent frame.
-/// `ends_row` in particular is the *precomputed* form of the rule this function
-/// used to evaluate — "the closing element is configured and its parent is a
-/// table" — see [`PathNodeInfo::ends_row`] for why the two are the same rule.
-/// Which table the row belongs to is unchanged: the innermost table still open,
-/// which is what makes an unconfigured subtree unable to perturb any output.
-#[inline]
-fn close_element(
-    path_tracker: &mut PathTracker,
-    xml_to_arrow_converter: &mut XmlToArrowConverter,
-) -> Result<LoopAction> {
-    // `None` at root depth: a stray end tag with no open element is a no-op.
-    let Some(frame) = path_tracker.leave() else {
-        return Ok(LoopAction::Continue);
-    };
-
-    if frame.is_table {
-        xml_to_arrow_converter.end_table();
-    }
-    if frame.ends_row {
-        xml_to_arrow_converter.end_current_row()?;
-    }
-    // Stop after closing the configured path, so header-only reads exit without
-    // scanning the remainder of the document.
-    if frame.is_stop {
-        return Ok(LoopAction::Break);
-    }
-    Ok(LoopAction::Continue)
-}
-
-/// Resolves a general reference in element text (`&#66;`, `&amp;`,
-/// `&custom;`) and appends the resolved bytes to the fields listening at
-/// `node_id`.
-///
-/// Two resolution steps cover the complete vocabulary a non-DTD-aware parser
-/// can handle: character references (`&#66;`, `&#x41;`) and the five
-/// predefined entities. A 4-byte stack buffer keeps the char-ref path
-/// allocation-free. An undeclared/custom entity cannot be resolved without
-/// DTD support; silently dropping it — the historical behavior — corrupted
-/// the extracted value, so it errors instead, but only when a configured
-/// field is actually capturing at this node.
-///
-/// Kept out of line (like `parse_attributes`): references are rare relative
-/// to Start/Text/End events, and inlining this — with its error construction
-/// — would grow `handle_event` for no hot-path benefit.
-#[inline(never)]
-fn handle_general_ref(
-    e: BytesRef<'_>,
-    node_id: PathNodeId,
-    xml_to_arrow_converter: &mut XmlToArrowConverter,
-) -> Result<()> {
-    if let Some(ch) = e.resolve_char_ref().map_err(Error::from_reader)? {
-        let mut utf8_buf = [0u8; 4];
-        let encoded = ch.encode_utf8(&mut utf8_buf);
-        xml_to_arrow_converter.add_element_text(node_id, encoded.as_bytes(), false);
-        return Ok(());
-    }
-
-    // The predefined-entity lookup requires a `&str`, but the vocabulary
-    // (`amp`, `lt`, `gt`, `quot`, `apos`) is ASCII, so invalid UTF-8 simply
-    // fails to resolve.
-    let text = e.into_inner();
-    let resolved = std::str::from_utf8(&text)
-        .ok()
-        .and_then(escape::resolve_predefined_entity);
-    match resolved {
-        Some(entity_text) => {
-            xml_to_arrow_converter.add_element_text(node_id, entity_text.as_bytes(), false);
-        }
-        None => {
-            if let Some((meta, row_index)) = xml_to_arrow_converter.active_field_meta(node_id) {
-                return Err(Error::ParseError {
-                    field: Arc::from(meta.name.as_str()),
-                    path: Arc::from(meta.xml_path.as_str()),
-                    value: String::from_utf8_lossy(&text).into_owned(),
-                    kind: ParseKind::UnresolvedEntity,
-                    // Raised mid-row; see `duplicate_value_error`.
-                    location: Box::new(ErrorLocation {
-                        row: Some(row_index),
-                        position: None,
-                    }),
-                });
-            }
-        }
-    }
-    Ok(())
-}
-
-/// Processes a single XML event, updating path tracking, table builders, and field values.
-///
-/// This function encapsulates the core event-handling logic shared by both the
-/// buffered and zero-copy parsing paths. Extracting it avoids duplicating the
-/// match arms while keeping each loop wrapper focused solely on how it obtains
-/// the next event.
-///
-/// On every `Event::Start` / `Event::Empty`, `path_tracker.enter()` returns
-/// the new node together with a borrow of its `PathNodeInfo`. We extract the
-/// few fields the arm actually needs (`table_index`, `has_attribute_children`)
-/// before doing any further work on the converter, so the immutable borrow
-/// of the registry ends and the converter is free to be mutated. The parent's
-/// `is_table` flag — needed when this element later closes — was cached onto
-/// the path-tracker frame by `enter()`, so we never re-read `node_info[]` at
-/// `Event::End` time.
-///
-/// `inline(always)`, not `inline`: this function exists to be written once and
-/// shared by the event pumps, not to be *called* by them. It sits astride every
-/// XML event, so a call here costs argument setup, a return, and the loss of
-/// cross-function optimization on the hottest path in the crate — measured at
-/// around 6% more instructions when the inliner declined it after unrelated
-/// growth in the value-append helpers. Its size is deliberately kept low for
-/// the same reason: rare arms and error construction live in `#[cold]` /
-/// `#[inline(never)]` helpers so that what lands here stays small.
-///
-/// Whether it is inlined is checkable without a benchmark: if
-/// `nm target/release/deps/parse_benchmark-* | grep handle_event` prints
-/// anything, it is not.
+/// `inline(always)`, because this runs for every event and exists to be written
+/// once, not to be called: when the inliner declined it, everything took about
+/// 6% more instructions. Its size is kept down for the same reason, with
+/// anything rare in a function of its own. CI checks that it has no symbol,
+/// which means it was inlined.
 #[inline(always)]
-fn handle_event<const PARSE_ATTRIBUTES: bool>(
+fn handle_event<const READ_ATTRIBUTES: bool>(
     event: Event<'_>,
     decoder: Decoder,
-    path_tracker: &mut PathTracker,
-    xml_to_arrow_converter: &mut XmlToArrowConverter,
-    attr_name_buffer: &mut Vec<u8>,
+    engine: &mut Engine,
 ) -> Result<LoopAction> {
     match event {
-        Event::Start(e) => {
-            // `strip_namespaces` (default) resolves the local name, dropping any
-            // `ns:` prefix; disabling it uses the raw qualified name and skips
-            // quick-xml's per-name `:` scan — identical output for prefix-free
-            // documents (see `ParserOptions::strip_namespaces`).
-            let name_bytes = if xml_to_arrow_converter.strip_namespaces {
-                e.local_name().into_inner()
-            } else {
-                e.name().into_inner()
-            };
-
-            // Fused lookup: child resolution + node-info read in one pass.
-            // The `&PathNodeInfo` borrow is tied to the registry (not the
-            // converter), so the repeated-element check can run on it before
-            // the bits the rest of the arm needs are extracted into Copy
-            // locals.
-            let (node_id_opt, table_index, has_attrs) =
-                match path_tracker.enter(name_bytes, &xml_to_arrow_converter.compiled.registry) {
-                    Some((id, info)) => {
-                        // Re-entering a field element whose row value is
-                        // already set means the element appeared twice —
-                        // rejected while `info` is in hand (no extra
-                        // registry read; see enter_field_element), which
-                        // also marks the field present for this row.
-                        if !info.field_indices.is_empty() {
-                            XmlToArrowConverter::enter_field_element(
-                                &mut xml_to_arrow_converter.table_builders,
-                                &xml_to_arrow_converter.builder_stack,
-                                info,
-                            )?;
-                        }
-                        (Some(id), info.table_index, info.has_attribute_children)
-                    }
-                    None => (None, None, false),
-                };
-
-            if let Some(table_idx) = table_index {
-                // node_id is Some when info was returned, so this unwrap holds.
-                xml_to_arrow_converter.start_table(table_idx, node_id_opt.unwrap());
-            }
-
-            if PARSE_ATTRIBUTES && has_attrs {
-                parse_attributes(
-                    decoder,
-                    e.attributes(),
-                    path_tracker,
-                    xml_to_arrow_converter,
-                    attr_name_buffer,
-                )?;
-            }
-        }
+        Event::Start(e) => open_element::<READ_ATTRIBUTES>(&e, decoder, engine)?,
         Event::Empty(e) => {
-            // `strip_namespaces` (default) resolves the local name, dropping any
-            // `ns:` prefix; disabling it uses the raw qualified name and skips
-            // quick-xml's per-name `:` scan — identical output for prefix-free
-            // documents (see `ParserOptions::strip_namespaces`).
-            let name_bytes = if xml_to_arrow_converter.strip_namespaces {
-                e.local_name().into_inner()
-            } else {
-                e.name().into_inner()
-            };
-
-            let (node_id_opt, table_index, has_attrs) =
-                match path_tracker.enter(name_bytes, &xml_to_arrow_converter.compiled.registry) {
-                    Some((id, info)) => {
-                        // Same repeat guard and presence mark as
-                        // Event::Start: `<v/>` is a present, empty element.
-                        if !info.field_indices.is_empty() {
-                            XmlToArrowConverter::enter_field_element(
-                                &mut xml_to_arrow_converter.table_builders,
-                                &xml_to_arrow_converter.builder_stack,
-                                info,
-                            )?;
-                        }
-                        (Some(id), info.table_index, info.has_attribute_children)
-                    }
-                    None => (None, None, false),
-                };
-
-            if let Some(table_idx) = table_index {
-                xml_to_arrow_converter.start_table(table_idx, node_id_opt.unwrap());
-            }
-
-            if PARSE_ATTRIBUTES && has_attrs {
-                parse_attributes(
-                    decoder,
-                    e.attributes(),
-                    path_tracker,
-                    xml_to_arrow_converter,
-                    attr_name_buffer,
-                )?;
-            }
-
-            // Empty elements have no children or text; close immediately. The
-            // frame `enter` just pushed carries the same bits an `Event::End`
-            // would pop, so the two paths cannot diverge.
-            return close_element(path_tracker, xml_to_arrow_converter);
+            open_element::<READ_ATTRIBUTES>(&e, decoder, engine)?;
+            return close_element(engine);
         }
+        Event::End(_) => return close_element(engine),
+        Event::Text(e) => engine.text(&e, true),
+        Event::CData(e) => engine.text(&e, false),
         Event::GeneralRef(e) => {
-            if let Some(node_id) = path_tracker.current() {
-                handle_general_ref(e, node_id, xml_to_arrow_converter)?;
+            if engine.is_known() {
+                handle_general_ref(e, engine)?;
             }
-        }
-        Event::Text(e) => {
-            if let Some(node_id) = path_tracker.current() {
-                let text = e.into_inner();
-                xml_to_arrow_converter.add_element_text(node_id, &text, true);
-            }
-        }
-        Event::CData(e) => {
-            if let Some(node_id) = path_tracker.current() {
-                let text = e.into_inner();
-                xml_to_arrow_converter.add_element_text(node_id, &text, false);
-            }
-        }
-        Event::End(_) => {
-            return close_element(path_tracker, xml_to_arrow_converter);
         }
         Event::Eof => {
-            // A well-formed document closes every element it opened, so the
-            // tracker is back at root depth here. Anything else means the input
-            // ended mid-element — a truncated file, a killed writer, a short
-            // read — and the rows parsed so far are a plausible-looking
-            // *partial* result. Returning them silently is the worst failure
-            // mode this crate has, so fail instead.
-            //
-            // quick-xml's `check_end_names` only rejects *mismatched* end tags,
-            // never *missing* ones, so this is the only point at which
-            // truncation is detectable. `stop_at_paths` exits via
-            // `close_element`'s Break and never reaches this arm, so deliberate
-            // early stops keep working.
-            let depth = path_tracker.depth();
-            if depth > 0 && !xml_to_arrow_converter.allow_truncated_input {
-                return Err(truncated_input_error(depth));
+            // quick-xml rejects end tags that do not match, but not missing
+            // ones, so a truncated document only shows here. What was read so
+            // far looks like a complete result, so returning it without a word
+            // would be the worst way to fail.
+            let open_elements = engine.open_elements();
+            if open_elements > 0 && !engine.options().allow_truncated_input {
+                return Err(Error::TruncatedInput { open_elements });
             }
             return Ok(LoopAction::Break);
         }
@@ -2095,154 +648,124 @@ fn handle_event<const PARSE_ATTRIBUTES: bool>(
     Ok(LoopAction::Continue)
 }
 
-/// Builds the `TruncatedInput` error for the EOF completeness check. Outlined
-/// to keep `handle_event`'s body small — code-size growth there has cost more
-/// than 10% through lost inlining — even though this check itself runs only
-/// once per parse.
-#[cold]
-#[inline(never)]
-fn truncated_input_error(open_elements: usize) -> Error {
-    Error::TruncatedInput { open_elements }
-}
-
-/// Streaming (buffered) XML event loop for readers that implement `BufRead`.
-///
-/// This path copies each event into a reusable buffer via `read_event_into`.
-/// For in-memory byte slices, prefer `process_xml_events_slice` which avoids
-/// the copy entirely.
-fn process_xml_events<B: BufRead, const PARSE_ATTRIBUTES: bool>(
-    reader: &mut Reader<B>,
-    path_tracker: &mut PathTracker,
-    xml_to_arrow_converter: &mut XmlToArrowConverter,
-) -> Result<()> {
-    let mut buf = Vec::with_capacity(4096);
-    let mut attr_name_buffer = Vec::with_capacity(64);
-    // Decoder is `Copy` and reflects the reader's encoding, which does not
-    // change once parsing begins — read it once outside the hot loop.
-    let decoder = reader.decoder();
-
-    loop {
-        let event = reader
-            .read_event_into(&mut buf)
-            .map_err(Error::from_reader)?;
-        let action = handle_event::<PARSE_ATTRIBUTES>(
-            event,
-            decoder,
-            path_tracker,
-            xml_to_arrow_converter,
-            &mut attr_name_buffer,
-        )?;
-        if matches!(action, LoopAction::Break) {
-            break;
-        }
-        buf.clear();
-    }
-    Ok(())
-}
-
-/// Zero-copy XML event loop for in-memory byte slices.
-///
-/// When the XML input is already in memory, `Reader<&[u8]>::read_event()`
-/// returns events that borrow directly from the input slice — no buffer
-/// allocation or per-event copy required. This is the fast path for the
-/// common case where the caller has the full XML in a `&[u8]` or `&str`.
-fn process_xml_events_slice<const PARSE_ATTRIBUTES: bool>(
-    reader: &mut Reader<&[u8]>,
-    path_tracker: &mut PathTracker,
-    xml_to_arrow_converter: &mut XmlToArrowConverter,
-) -> Result<()> {
-    let mut attr_name_buffer = Vec::with_capacity(64);
-    // Decoder is `Copy` and reflects the reader's encoding, which does not
-    // change once parsing begins — read it once outside the hot loop.
-    let decoder = reader.decoder();
-
-    loop {
-        let event = reader.read_event().map_err(Error::from_reader)?;
-        let action = handle_event::<PARSE_ATTRIBUTES>(
-            event,
-            decoder,
-            path_tracker,
-            xml_to_arrow_converter,
-            &mut attr_name_buffer,
-        )?;
-        if matches!(action, LoopAction::Break) {
-            break;
-        }
-    }
-    Ok(())
-}
-
-#[inline(never)]
-fn parse_attributes(
+#[inline(always)]
+fn open_element<const READ_ATTRIBUTES: bool>(
+    e: &BytesStart<'_>,
     decoder: Decoder,
-    mut attributes: Attributes,
-    path_tracker: &mut PathTracker,
-    xml_to_arrow_converter: &mut XmlToArrowConverter,
-    attr_name_buffer: &mut Vec<u8>,
+    engine: &mut Engine,
 ) -> Result<()> {
-    // For trusted inputs, skip quick-xml's duplicate-attribute detection.
-    // That check is O(n²) in the element's attribute count and, more
-    // importantly, allocates a `Vec` per attribute-bearing element to record
-    // the seen key ranges — pure overhead when we don't act on duplicates.
-    if !xml_to_arrow_converter.validate_attributes {
-        attributes.with_checks(false);
+    // The full name needs no search for a colon, which is why it is the faster
+    // of the two for documents without prefixes.
+    let has_attributes = if engine.options().strip_namespaces {
+        engine.open(e.local_name().into_inner())?
+    } else {
+        engine.open(e.name().into_inner())?
+    };
+    if READ_ATTRIBUTES && has_attributes {
+        parse_attributes(e, decoder, engine)?;
     }
-    // Hoisted out of the loop: same `:`-scan trade-off as element names, applied
-    // to each attribute key (see `ParserOptions::strip_namespaces`).
-    let strip_namespaces = xml_to_arrow_converter.strip_namespaces;
+    Ok(())
+}
+
+#[inline(always)]
+fn close_element(engine: &mut Engine) -> Result<LoopAction> {
+    Ok(if engine.close()? {
+        LoopAction::Break
+    } else {
+        LoopAction::Continue
+    })
+}
+
+/// Resolves a reference in element text: a character reference (`&#66;`) or one
+/// of the five predefined entities.
+///
+/// Anything else would need a DTD. Dropping it would corrupt the value, so it is
+/// an error, but only if a column takes the text here.
+#[inline(never)]
+fn handle_general_ref(e: BytesRef<'_>, engine: &mut Engine) -> Result<()> {
+    if let Some(ch) = e.resolve_char_ref().map_err(Error::from_reader)? {
+        engine.text(ch.encode_utf8(&mut [0u8; 4]).as_bytes(), false);
+        return Ok(());
+    }
+    // The predefined names are ASCII, so invalid UTF-8 is simply not one.
+    let resolved = std::str::from_utf8(&e)
+        .ok()
+        .and_then(escape::resolve_predefined_entity);
+    match resolved {
+        Some(text) => engine.text(text.as_bytes(), false),
+        None => engine.unresolved_reference(&e)?,
+    }
+    Ok(())
+}
+
+#[inline(never)]
+fn parse_attributes(e: &BytesStart<'_>, decoder: Decoder, engine: &mut Engine) -> Result<()> {
+    let mut attributes = e.attributes();
+    // quick-xml's check for duplicates allocates for every element.
+    attributes.with_checks(engine.options().check_attributes);
+    let strip_namespaces = engine.options().strip_namespaces;
     for attribute in attributes {
         let attribute = attribute.map_err(Error::from_attribute)?;
-        let key = if strip_namespaces {
+        let name = if strip_namespaces {
             attribute.key.local_name().into_inner()
         } else {
             attribute.key.into_inner()
         };
-
-        // Reuse buffer to avoid allocation: build "@key" as bytes
-        attr_name_buffer.clear();
-        attr_name_buffer.push(b'@');
-        attr_name_buffer.extend_from_slice(key);
-
-        // Attributes only need the node ID; the `&PathNodeInfo` borrow
-        // returned by enter() is dropped immediately so the converter can
-        // be mutated below.
-        let attr_node_id = path_tracker
-            .enter(attr_name_buffer, &xml_to_arrow_converter.compiled.registry)
-            .map(|(id, _)| id);
-        if let Some(id) = attr_node_id {
-            // Attribute values are almost always plain UTF-8 needing no
-            // processing; in that case `decoded_and_normalized_value` is
-            // wasted work — it runs a per-attribute decode + unescape, and
-            // `Utf8` fields are validated exactly once at row finalization
-            // (`append_current_value`) anyway while numeric fields parse
-            // straight from bytes. The slow path triggers on exactly the
-            // bytes a conforming parser must process: `&` starts an entity
-            // or character reference, and literal `\t`, `\r`, `\n` become
-            // spaces under XML 1.0 attribute-value normalization
-            // (https://www.w3.org/TR/xml/#AVNormalize). Values containing
-            // none of the four are byte-identical either way.
-            //
-            // Element text (`Event::Text`) intentionally stays raw: the XML
-            // spec applies this normalization to attribute values only.
-            let raw = attribute.value.as_ref();
-            if raw
-                .iter()
-                .any(|b| matches!(b, b'&' | b'\t' | b'\r' | b'\n'))
-            {
-                // `Implicit1_0` selects plain XML 1.0 normalization (no
-                // XML 1.1 extras), the same default the deprecated
-                // `decode_and_unescape_value` hardcoded.
-                let value = attribute
-                    .decoded_and_normalized_value(XmlVersion::Implicit1_0, decoder)
-                    .map_err(Error::from_reader)?;
-                xml_to_arrow_converter.set_field_value_for_node(id, value.as_bytes());
-            } else {
-                xml_to_arrow_converter.set_field_value_for_node(id, raw);
-            }
+        let Some(id) = engine.attribute(name) else {
+            continue;
+        };
+        // Most values can be taken as they are. Only references and the three
+        // characters that XML turns into spaces need the slow path
+        // (https://www.w3.org/TR/xml/#AVNormalize). The spec has this rule for
+        // attributes only; element text stays as written.
+        let raw = attribute.value.as_ref();
+        if raw
+            .iter()
+            .any(|b| matches!(b, b'&' | b'\t' | b'\r' | b'\n'))
+        {
+            // `Implicit1_0` is normalization without the extras of XML 1.1.
+            let value = attribute
+                .decoded_and_normalized_value(XmlVersion::Implicit1_0, decoder)
+                .map_err(Error::from_reader)?;
+            engine.attribute_value(id, value.as_bytes());
+        } else {
+            engine.attribute_value(id, raw);
         }
-        path_tracker.leave();
     }
     Ok(())
+}
+
+/// The event loop for a `BufRead`, which copies each event into a buffer.
+fn process_xml_events<B: BufRead, const READ_ATTRIBUTES: bool>(
+    reader: &mut Reader<B>,
+    engine: &mut Engine,
+) -> Result<()> {
+    let mut buf = Vec::with_capacity(4096);
+    // The encoding does not change once parsing has begun.
+    let decoder = reader.decoder();
+    loop {
+        let event = reader
+            .read_event_into(&mut buf)
+            .map_err(Error::from_reader)?;
+        if handle_event::<READ_ATTRIBUTES>(event, decoder, engine)? == LoopAction::Break {
+            return Ok(());
+        }
+        buf.clear();
+    }
+}
+
+/// The event loop for a slice, where events borrow from the input.
+fn process_xml_events_slice<const READ_ATTRIBUTES: bool>(
+    reader: &mut Reader<&[u8]>,
+    engine: &mut Engine,
+) -> Result<()> {
+    let decoder = reader.decoder();
+    loop {
+        let event = reader.read_event().map_err(Error::from_reader)?;
+        if handle_event::<READ_ATTRIBUTES>(event, decoder, engine)? == LoopAction::Break {
+            return Ok(());
+        }
+    }
 }
 
 // === Streaming (batched) output ===
@@ -2252,7 +775,7 @@ fn parse_attributes(
 // dataset. The types below bound that: `BatchStream` steps the same
 // `handle_event` core one event at a time and emits a table's accumulated
 // rows whenever the table crosses a `BatchOptions` threshold. Flushing is
-// value-transparent (see `TableBuilder::flush`): concatenating a table's
+// value-transparent (see `Engine::flush`): concatenating a table's
 // streamed batches reproduces the collect-everything output exactly.
 
 /// Flush thresholds for the streaming entry points ([`Parser::parse_batches`]
@@ -2461,9 +984,7 @@ pub struct BatchStream<'p, S> {
     /// Copy of the reader's decoder, read once — the encoding cannot change
     /// once parsing begins (mirrors the collect-everything loops).
     decoder: Decoder,
-    path_tracker: PathTracker,
-    converter: XmlToArrowConverter,
-    attr_name_buffer: Vec<u8>,
+    engine: Engine,
     state: StreamState,
     /// The stream holds its `Parser` by value, so nothing here borrows. The
     /// lifetime survives only because it is part of the published type, and
@@ -2480,13 +1001,11 @@ impl<'p, S: EventSource> BatchStream<'p, S> {
         Self {
             source,
             decoder,
-            path_tracker: PathTracker::new(&parser.inner.registry),
-            converter: XmlToArrowConverter::new(
-                &parser,
+            engine: Engine::new(
+                Arc::clone(&parser.inner.plan),
                 options.max_rows_per_batch,
                 options.max_bytes_per_batch,
             ),
-            attr_name_buffer: Vec::with_capacity(64),
             state: StreamState::Running,
             parser,
             _parser_lifetime: PhantomData,
@@ -2499,9 +1018,9 @@ impl<'p, S: EventSource> BatchStream<'p, S> {
     /// will keep accumulating and so wants its buffers sized, from the final
     /// drain, where reserving would allocate for rows that never arrive.
     fn flush_table(&mut self, table_idx: usize, more_rows_expected: bool) -> Result<TableBatch> {
-        let batch = self.converter.table_builders[table_idx].flush(more_rows_expected)?;
+        let batch = self.engine.flush(table_idx, more_rows_expected)?;
         Ok(TableBatch {
-            table: self.parser.inner.table_names[table_idx].clone(),
+            table: Arc::clone(&self.parser.inner.plan.tables[table_idx].name),
             batch,
         })
     }
@@ -2512,31 +1031,23 @@ impl<'p, S: EventSource> BatchStream<'p, S> {
         let StreamState::Draining { next_table } = self.state else {
             return None;
         };
-        for table_idx in next_table..self.converter.table_builders.len() {
-            let table = &self.converter.table_builders[table_idx];
-            // Structural tables never emit; tables whose rows all went out
-            // in threshold flushes have nothing left. Skipping them keeps
-            // the "a yielded batch always has ≥ 1 row" contract.
-            if table.field_builders.is_empty() || table.rows_in_batch == 0 {
-                continue;
-            }
+        // Tables without rows are skipped, so a batch always has at least one.
+        if let Some(table_idx) = self.engine.next_table_with_rows(next_table) {
             self.state = StreamState::Draining {
                 next_table: table_idx + 1,
             };
-            return match self.flush_table(table_idx, false) {
-                Ok(item) => Some(Ok(item)),
-                Err(e) => {
-                    self.state = StreamState::Done;
-                    Some(Err(e))
-                }
-            };
+            let item = self.flush_table(table_idx, false);
+            if item.is_err() {
+                self.state = StreamState::Done;
+            }
+            return Some(item);
         }
         self.state = StreamState::Done;
         // Every row has been emitted, so this is the streaming counterpart of
-        // `XmlToArrowConverter::finish`'s sweep. Batches already yielded stay
+        // the check in `Engine::finish`. Batches already yielded stay
         // valid: the error says the *config* did not match the document, not
         // that the rows are wrong.
-        self.converter.unmatched_fields_error().map(Err)
+        self.engine.check_unmatched().err().map(Err)
     }
 }
 
@@ -2556,27 +1067,15 @@ impl<'p, S: EventSource> Iterator for BatchStream<'p, S> {
                             return Some(Err(Error::from_reader(e)));
                         }
                     };
-                    // Runtime dispatch on `needs_attrs` where the collect
+                    // Runtime dispatch on `reads_attributes` where the collect
                     // loops monomorphize: one perfectly-predicted branch per
                     // event buys a single public stream type per source.
                     // Keep the surrounding read/Break discipline in lockstep
                     // with `process_xml_events` / `process_xml_events_slice`.
-                    let handled = if self.parser.inner.needs_attrs {
-                        handle_event::<true>(
-                            event,
-                            self.decoder,
-                            &mut self.path_tracker,
-                            &mut self.converter,
-                            &mut self.attr_name_buffer,
-                        )
+                    let handled = if self.parser.inner.plan.options.reads_attributes {
+                        handle_event::<true>(event, self.decoder, &mut self.engine)
                     } else {
-                        handle_event::<false>(
-                            event,
-                            self.decoder,
-                            &mut self.path_tracker,
-                            &mut self.converter,
-                            &mut self.attr_name_buffer,
-                        )
+                        handle_event::<false>(event, self.decoder, &mut self.engine)
                     };
                     let action = match handled {
                         Ok(action) => action,
@@ -2591,10 +1090,10 @@ impl<'p, S: EventSource> Iterator for BatchStream<'p, S> {
                     // a stop-path close can both finalize a row (tripping a
                     // threshold) and end the parse. The flushed batch goes
                     // out now; the next call continues draining.
-                    if matches!(action, LoopAction::Break) {
+                    if action == LoopAction::Break {
                         self.state = StreamState::Draining { next_table: 0 };
                     }
-                    if let Some(table_idx) = self.converter.pending_flush.take() {
+                    if let Some(table_idx) = self.engine.take_full_table() {
                         return match self.flush_table(table_idx, true) {
                             Ok(item) => Some(Ok(item)),
                             Err(e) => {
@@ -2680,11 +1179,13 @@ mod tests {
     use super::*;
     use crate::config::Config;
     use crate::config_from_yaml;
+    use crate::errors::ParseKind;
     use approx::abs_diff_eq;
     use arrow::array::{
-        BooleanArray, Float32Array, Float64Array, Int8Array, Int16Array, Int32Array, Int64Array,
-        StringArray, UInt8Array, UInt16Array, UInt32Array, UInt64Array,
+        Array, BooleanArray, Float32Array, Float64Array, Int8Array, Int16Array, Int32Array,
+        Int64Array, StringArray, UInt8Array, UInt16Array, UInt32Array, UInt64Array,
     };
+    use arrow::datatypes::DataType;
     use rstest::rstest;
 
     /// `Parser::new(config)?.parse(reader)` in a single call.
@@ -7833,96 +6334,6 @@ mod tests {
             let streamed = collect_streamed(&parser, xml, BatchOptions::default());
             assert!(!streamed.contains_key("missing"));
             assert_eq!(streamed["t"].len(), 1);
-        }
-
-        #[test]
-        #[cfg(target_pointer_width = "64")] // u32::MAX + 1 needs a 64-bit usize
-        fn row_index_past_u32_max_errors_instead_of_wrapping_fks() {
-            // 2^32 real rows aren't testable, so drive the mechanism
-            // directly: place a table on the stack with its (private)
-            // row_index just past what a UInt32 <level> column can hold and
-            // finalize a row. Before the checked conversion this wrapped
-            // silently, mis-linking every subsequent child row.
-            let config = config_from_yaml!(
-                r#"
-                tables:
-                  - name: items
-                    xml_path: /data
-                    levels: [item]
-                    fields:
-                      - name: v
-                        xml_path: /data/item/v
-                        data_type: Int32
-                "#
-            );
-            let parser = Parser::new(&config).unwrap();
-            let mut converter = XmlToArrowConverter::new(&parser, usize::MAX, usize::MAX);
-            let node_id = parser
-                .inner
-                .registry
-                .get_child(PathNodeId::ROOT, b"data")
-                .unwrap();
-            converter.start_table(0, node_id);
-
-            // The last representable index is fine...
-            converter.table_builders[0].row_index = u32::MAX as usize;
-            converter.table_builders[0].field_builders[0].set_current_value(b"1");
-            converter.end_current_row().unwrap();
-
-            // ...one past it must error, naming the table.
-            converter.table_builders[0].row_index = u32::MAX as usize + 1;
-            converter.table_builders[0].field_builders[0].set_current_value(b"2");
-            let err = converter.end_current_row().unwrap_err();
-            assert!(matches!(err, Error::RowIndexOverflow { .. }));
-            assert!(err.to_string().contains("items"));
-        }
-
-        #[test]
-        fn max_bytes_per_batch_ceiling_reserves_headroom_below_i32_offsets() {
-            // The budget is checked only *after* a row is appended, so the
-            // ceiling has to sit far enough below a StringBuilder's i32-offset
-            // limit that the final row before a flush still fits. A ceiling of
-            // exactly i32::MAX would not: the row crossing it panics inside
-            // Arrow on append, before any flush check runs. Pin the headroom
-            // itself, not just the clamp, since that is the property doing the
-            // work — without asserting the exact split, which is tunable.
-            let headroom = i32::MAX as usize - MAX_BATCH_BYTES_CEILING;
-            assert!(
-                headroom >= 64 * 1024 * 1024,
-                "ceiling leaves only {headroom} bytes below the i32 offset \
-                 limit — too little to absorb the row that trips the flush"
-            );
-
-            let config = config_from_yaml!(
-                r#"
-                tables:
-                  - name: t
-                    xml_path: /data
-                    levels: [row]
-                    fields:
-                      - name: v
-                        xml_path: /data/row/v
-                        data_type: Utf8
-                "#
-            );
-            let parser = Parser::new(&config).unwrap();
-
-            // An over-large budget is clamped down to the ceiling...
-            let clamped_high = XmlToArrowConverter::new(&parser, 8192, usize::MAX);
-            assert_eq!(clamped_high.max_bytes_per_batch, MAX_BATCH_BYTES_CEILING);
-
-            // ...including one that would land exactly on the hard limit the
-            // headroom exists to stay clear of.
-            let at_hard_limit = XmlToArrowConverter::new(&parser, 8192, i32::MAX as usize);
-            assert_eq!(at_hard_limit.max_bytes_per_batch, MAX_BATCH_BYTES_CEILING);
-
-            // A zero budget is clamped up to 1, so no batch is ever empty.
-            let clamped_low = XmlToArrowConverter::new(&parser, 8192, 0);
-            assert_eq!(clamped_low.max_bytes_per_batch, 1);
-
-            // A value already within the ceiling is left untouched.
-            let unclamped = XmlToArrowConverter::new(&parser, 8192, 64 * 1024 * 1024);
-            assert_eq!(unclamped.max_bytes_per_batch, 64 * 1024 * 1024);
         }
 
         #[test]

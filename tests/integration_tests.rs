@@ -578,7 +578,7 @@ fn test_parser_serves_two_concurrent_streams() {
     // `BatchStream` borrows its `Parser` immutably, which the docs advertise
     // as "one compiled parser can serve many concurrent streams". Two live
     // streams advanced alternately must stay fully independent — each owns its
-    // own converter, path tracker and row counters, sharing only the
+    // own columns, position and row counters, sharing only the
     // immutable compiled trie.
     let file_a = write_xml_tempfile(
         r#"<data><row><v>1</v></row><row><v>2</v></row><row><v>3</v></row></data>"#,
