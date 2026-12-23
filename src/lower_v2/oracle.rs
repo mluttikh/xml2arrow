@@ -7,6 +7,7 @@
 
 use crate::check::{Reason, check};
 use crate::errors::Error;
+use crate::mapping::schema::assert_agrees;
 use std::fmt::Write;
 
 use super::tests::{outcome_of, show};
@@ -750,6 +751,7 @@ fn the_engine_agrees_with_the_definitions() {
     let (mut lists, mut namespaces) = (0, 0);
     while configs < 1_500 {
         let yaml = config(&mut random);
+        assert_agrees(&yaml);
         // Most of the paths out of a row are not allowed, and some configs have
         // no plan yet.
         let Ok(mapping) = Mapping::from_yaml(&yaml) else {

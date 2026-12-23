@@ -214,6 +214,9 @@ cargo bench --bench parse_benchmark -- --baseline before 'parse_(tiny|small|wide
   that knows them.**
 - `src/mapping.rs`, `src/mapping/` — version 2 of the config format: reads a file
   and checks it. **All version 2 validation lives here**, in `check.rs`.
+- `schema/config-v2-preview.json` — the JSON Schema for editors, written by hand. A
+  new key, type or word goes in there too: `src/mapping/schema.rs` compares it with
+  the loader, on every config that other tests load.
 - `src/lower_v2.rs` — a checked version 2 file, as a plan.
   `src/lower_v2/paths.rs` makes one state machine of all its paths, so that an
   element is one lookup with wildcards too. `src/lower_v2/oracle.rs` holds the engine against a second, simple implementation of the rules on random

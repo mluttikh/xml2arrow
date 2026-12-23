@@ -973,6 +973,17 @@ fn scalar(name: &str) -> Option<Scalar> {
     }
 }
 
+/// Every name that [`Checker::data_type`] knows.
+#[cfg(test)]
+pub(super) fn type_names() -> Vec<String> {
+    let plain = PLAIN_TYPES.iter().map(|(name, _)| name.to_string());
+    let units = UNITS.iter().map(|(unit, _)| unit);
+    let times = units.flat_map(|unit| [format!("timestamp({unit})"), format!("datetime({unit})")]);
+    let scalars: Vec<String> = plain.chain(["date".to_string()]).chain(times).collect();
+    let lists = scalars.iter().map(|name| format!("list<{name}>"));
+    lists.chain(scalars.iter().cloned()).collect()
+}
+
 fn name<T: PartialEq>(names: &[(&'static str, T)], of: &T) -> &'static str {
     let found = names.iter().find(|(_, value)| value == of);
     found.map_or("unknown", |(name, _)| name)
@@ -1041,12 +1052,14 @@ fn distance(a: &str, b: &str) -> usize {
 #[cfg(test)]
 mod tests {
     use super::super::Refused;
+    use super::super::schema::assert_agrees;
     use super::*;
     use rstest::rstest;
 
     // --- Files that are fine ---
 
     fn load(yaml: &str) -> Mapping {
+        assert_agrees(yaml);
         Mapping::from_yaml(yaml).unwrap_or_else(|refused| match refused {
             Refused::Problems(problems) => {
                 let lines: Vec<String> = problems.iter().map(Problem::to_string).collect();
@@ -1340,6 +1353,7 @@ tables:
     // --- Files that are not ---
 
     fn problems(yaml: &str) -> Vec<String> {
+        assert_agrees(yaml);
         match Mapping::from_yaml(yaml) {
             Err(Refused::Problems(problems)) => problems.iter().map(Problem::to_string).collect(),
             Err(Refused::Unreadable(error)) => panic!("{yaml}\n{error}"),
@@ -1721,6 +1735,7 @@ tables:
                 let at = random(letters.len());
                 letters[at] = pieces[random(pieces.len())].to_string();
             }
+            assert_agrees(&letters.concat());
             match Mapping::from_yaml(letters.concat()) {
                 Ok(_) => accepted += 1,
                 Err(Refused::Problems(problems)) => {
