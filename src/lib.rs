@@ -34,12 +34,16 @@ pub use errors::{Error, Result};
 pub mod lint;
 pub use lint::Lint;
 
+#[cfg_attr(not(test), expect(dead_code))]
+mod check;
 mod columns;
+#[cfg_attr(not(test), expect(dead_code))]
+mod describe;
 #[cfg_attr(not(test), expect(dead_code))]
 mod diff;
 mod engine;
 mod lower_v1;
-#[cfg_attr(not(test), expect(dead_code))]
+#[cfg_attr(not(test), allow(dead_code))]
 mod lower_v2;
 // Nothing uses it outside the tests until it can be turned into a plan.
 #[cfg_attr(not(test), expect(dead_code))]

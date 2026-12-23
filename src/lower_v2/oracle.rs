@@ -5,6 +5,8 @@
 //! whole document is a tree, and every question is answered by searching it.
 //! Being slow and simple is the point.
 
+use crate::check::{Reason, check};
+use crate::errors::Error;
 use std::fmt::Write;
 
 use super::tests::{outcome_of, show};
@@ -720,6 +722,22 @@ fn value_of(pieces: &[(&str, bool)], read: &Read) -> Option<String> {
     (has_cdata || !letters.is_empty()).then(|| letters.iter().map(|letter| letter.0).collect())
 }
 
+/// A document, its elements, and the moment at which it ends.
+fn document(random: &mut Random) -> (String, Vec<Element>, usize) {
+    let mut writer = Writer {
+        random,
+        xml: String::new(),
+        now: 0,
+        elements: Vec::new(),
+        declared: Vec::new(),
+        is_fancy: false,
+    };
+    writer.is_fancy = writer.random.one_in(2);
+    writer.element("r", None, 1);
+    let end = writer.now + 1;
+    (writer.xml, writer.elements, end)
+}
+
 /// `ORACLE_SEED=7 cargo test oracle` tries other configs and documents. After a
 /// change to the rules, try a few dozen: some differences take that many.
 #[test]
@@ -742,18 +760,7 @@ fn the_engine_agrees_with_the_definitions() {
         };
         configs += 1;
         for _ in 0..8 {
-            let mut writer = Writer {
-                random: &mut random,
-                xml: String::new(),
-                now: 0,
-                elements: Vec::new(),
-                declared: Vec::new(),
-                is_fancy: false,
-            };
-            writer.is_fancy = writer.random.one_in(2);
-            writer.element("r", None, 1);
-            let end = writer.now + 1;
-            let Writer { xml, elements, .. } = writer;
+            let (xml, elements, end) = document(&mut random);
             let document = Document {
                 elements: &elements,
                 end,
@@ -801,4 +808,77 @@ fn the_engine_agrees_with_the_definitions() {
         .all(|(count, enough)| *count > enough);
     assert!(is_enough, "{counts:?}");
     println!("{counts:?}");
+}
+
+/// `check` looks paths up in its own way. It must not miss what the engine finds,
+/// and has to explain everything that finds nothing.
+#[test]
+fn a_check_of_a_document_agrees_with_the_engine() {
+    let seed = std::env::var("ORACLE_SEED").map_or(1, |seed| seed.parse().expect("a number"));
+    let mut random = Random(seed);
+    let (mut lost, mut unused, mut without_rows, mut fine) = (0, 0, 0, 0);
+    let mut configs = 0;
+    while configs < 1_000 {
+        let yaml = config(&mut random);
+        let Ok(mapping) = Mapping::from_yaml(&yaml) else {
+            continue;
+        };
+        let mut strict = mapping.clone();
+        strict.options.unmatched_is_error = true;
+        let Ok(parser) = Parser::from_mapping(&strict) else {
+            continue;
+        };
+        configs += 1;
+        for _ in 0..4 {
+            let (xml, _, _) = document(&mut random);
+            let unmatched = match parser.parse_slice(xml.as_bytes()) {
+                Ok(_) => Vec::new(),
+                Err(Error::UnmatchedFields { fields, .. }) => fields,
+                Err(_) => continue,
+            };
+            let report = check(&mapping, xml.as_bytes()).unwrap();
+            assert!(report.error.is_none());
+            let context = format!("{yaml}\n{xml}\n{report}");
+            for (table, rows) in &report.rows {
+                let of_rows = format!("'rows' of table '{table}'");
+                let about = |place: &str| -> Vec<&Reason> {
+                    let findings = report.findings.iter();
+                    let findings = findings.filter(|finding| finding.place == place);
+                    findings.map(|finding| &finding.reason).collect()
+                };
+                let table_config = mapping.tables.iter().find(|t| t.name == *table).unwrap();
+                let about_rows = about(&of_rows);
+                let has_no_rows = about_rows.len() == table_config.rows.len();
+                assert_eq!(has_no_rows, *rows == 0, "{context}");
+                without_rows += usize::from(has_no_rows);
+                if has_no_rows {
+                    continue;
+                }
+                for column in &table_config.columns {
+                    let Source::Read(_) = column.source else {
+                        continue;
+                    };
+                    let is_unmatched = unmatched
+                        .iter()
+                        .any(|field| field.table == *table && field.field == column.name);
+                    let of = format!("'path' of column '{}' in table '{table}'", column.name);
+                    let about = about(&of);
+                    match about[..] {
+                        [] if is_unmatched => assert!(!about_rows.is_empty(), "{context}"),
+                        [] => fine += 1,
+                        [reason] => {
+                            assert!(is_unmatched, "{context}");
+                            match reason {
+                                Reason::NotThere { .. } => lost += 1,
+                                Reason::NeverUsed { .. } => unused += 1,
+                            }
+                        }
+                        _ => panic!("{context}"),
+                    }
+                }
+            }
+        }
+    }
+    println!("{lost} {unused} {without_rows} {fine}");
+    assert!(lost > 100 && unused > 25 && without_rows > 200 && fine > 500);
 }

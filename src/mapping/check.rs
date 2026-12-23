@@ -1007,7 +1007,10 @@ impl std::fmt::Display for Type {
 // --- Suggestions ---
 
 /// The candidate that `name` is probably a misspelling of.
-fn closest<'a>(name: &str, candidates: impl Iterator<Item = &'a str>) -> Option<&'a str> {
+pub(crate) fn closest<'a>(
+    name: &str,
+    candidates: impl Iterator<Item = &'a str>,
+) -> Option<&'a str> {
     // Up to a third of the letters: `rows` for `row`, but not for `path`.
     let limit = name.chars().count().div_ceil(3);
     candidates
