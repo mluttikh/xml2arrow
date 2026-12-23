@@ -16,8 +16,8 @@
 
 **Core philosophy:**
 - **Allocation-free hot path:** the event loop must not allocate.
-- **O(1) lookups:** integer `PathNodeId` indexing — never string matching
-  during parsing.
+- **O(1) lookups:** integer `NodeId` indexing — never path matching during
+  parsing.
 - **Correctness over cleverness:** silent data corruption is the worst
   failure mode; prefer a structured error over a guessed value.
 
@@ -25,37 +25,43 @@
 
 The converter operates in phases:
 
-1. **Setup (allocations allowed):** `Config` is validated (`config.rs`);
-   `PathRegistry` compiles every configured path into a trie of integer
-   `PathNodeId`s (`path_registry.rs`). `Parser` owns this compiled state so it
-   can be reused across many documents ("compile once, parse many").
+1. **Setup (allocations allowed):** `Config` is validated (`config.rs`), then
+   `lower_v1.rs` turns it into a `Plan` (`plan.rs`): a tree of the configured
+   paths in which every node lists what to do when its element opens, holds
+   text or closes. Which table a value belongs to and which element ends a row
+   are settled here, not while parsing. `Parser` owns the plan so it can be
+   reused across many documents ("compile once, parse many").
 2. **Streaming (hot path — no allocations):** two event loops in
    `xml_parser.rs` — `process_xml_events` (buffered readers) and
    `process_xml_events_slice` (zero-copy over `&[u8]`) — both delegate to
-   `handle_event`, which is written once. `PathTracker` mirrors XML nesting
-   with a stack of node IDs; unknown subtrees push placeholder frames so no
-   registry lookups happen inside them. Text/CDATA bytes are appended to the
-   active `FieldBuilder` raw; UTF-8 validation happens once per row per Utf8
+   `handle_event`, which is written once and passes each event to the `Engine`
+   (`engine.rs`). The engine knows neither quick-xml nor the config format: it
+   keeps its place in the tree with a stack of node IDs and does what the node
+   says. Inside an unconfigured element nothing is looked up. Text/CDATA bytes
+   are appended to the `Column` (`columns.rs`) raw; UTF-8 validation happens once per row per Utf8
    field, not per event.
-3. **Finalization:** `TableBuilder::finish` drains builders into one
+3. **Finalization:** `Engine::finish` drains the columns into one
    `RecordBatch` per table, returned as an ordered `IndexMap`.
 
 **Row semantics (load-bearing):** a row of table T is finalized when a
-*configured* (registry-known) direct child element of T's `xml_path` closes.
+*configured* (in the path tree) direct child element of T's `xml_path` closes.
 Unknown elements never delimit rows. Parent-link `levels` columns are labels
 for the index columns; their values come from ancestor tables' row counters.
 
 ## Critical Rules (MUST follow)
 
 ### 1. Hot-path performance
-Inside `process_xml_events`, `process_xml_events_slice`, `handle_event`,
-`close_element`, `PathTracker::enter`, and `set_field_value_for_node`:
+Inside `process_xml_events`, `process_xml_events_slice`, `handle_event`, and
+`Engine::{open, text, close, end_row}`:
 - **NEVER** clone a `String`/`Vec` or allocate, except appends into Arrow builders.
-- **NEVER** look anything up by string; use `PathNodeId` indexing.
-- Reuse buffers (`attr_name_buffer`, `parent_indices_buffer`, `current_value`).
+- **NEVER** look anything up by string, other than an element or attribute name
+  among the children of the current node; use `NodeId` and column indexing.
+- **NEVER** decide per event what a config already settles; decide it in
+  `lower_v1.rs` and put the answer on the node.
+- Reuse buffers (`Column::value`, `Column::held_whitespace`).
 - Keep `handle_event` small: rare arms and error construction go into
   `#[inline(never)]` / `#[cold]` helpers (see `handle_general_ref`,
-  `duplicate_value_error`). Code-size growth here has caused >10% regressions
+  `Engine::duplicate_value`). Code-size growth here has caused >10% regressions
   from lost inlining even when the added work was trivial.
 
 ### 2. Error handling
@@ -73,7 +79,7 @@ Inside `process_xml_events`, `process_xml_events_slice`, `handle_event`,
   numerics/booleans raise `MissingRequiredField`. Intentional asymmetry.
 - A *present but empty* element (`<v></v>`, `<v/>`, empty CDATA) is `""` for
   a Utf8 field even when nullable — null means *absent*. Tracked by
-  `FieldBuilder::present`, kept separate from `has_value` so the duplicate
+  `Column::present`, kept separate from `has_value` so the duplicate
   guard still allows `<v/><v>2</v>`. Numerics/booleans: empty stays missing.
 - A repeated value-bearing occurrence of a field's element in one row raises
   `ParseKind::DuplicateValue` (never concatenate). A value-less repeat
@@ -127,6 +133,9 @@ later config format can spell them with another key. Read them through
   every bug fix adds an end-to-end repro there** in addition to unit tests.
 - Config validation tests live in `src/config.rs`; error-mapping tests in
   `src/errors.rs`.
+- `tests/random_corpus.rs` holds 2,000 generated configs to recorded outcomes,
+  error text included. A change there is a change in behavior: re-record it
+  (see its module docs) only if that is the intent.
 - The full suite runs in seconds — run it often.
 
 ## Performance Verification (required when touching the parser)
@@ -138,7 +147,7 @@ cargo bench --bench parse_benchmark -- --save-baseline before 'parse_(tiny|small
 cargo bench --bench parse_benchmark -- --baseline before 'parse_(tiny|small|wide_fanout)'
 ```
 
-- `parse_tiny` isolates per-parse setup cost (validation + registry build);
+- `parse_tiny` isolates per-parse setup cost (validation + building the plan);
   `parse_small`/`medium`/`large`/`xlarge` are realistic sensor documents;
   `parse_wide_fanout` stresses per-element-open work (24 sibling fields).
 - **Beware machine drift:** baselines go stale within an hour on a laptop.
@@ -150,9 +159,8 @@ cargo bench --bench parse_benchmark -- --baseline before 'parse_(tiny|small|wide
 
 ### Adding a new data type (e.g. `Date32`)
 1. Add the variant to `DType` in `config.rs` and its `as_arrow_type` arm.
-2. In `xml_parser.rs`: add a `TypedArrayBuilder` variant, plus arms in
-   `from_dtype` and `finish`.
-3. Add the byte-slice → value parse arm in `FieldBuilder::append_current_value`.
+2. In `columns.rs`: add a `Values` variant, plus the arms the compiler asks for.
+3. Add the byte-slice → value conversion in `Values::append`.
 4. If scale/offset should (not) apply, update `FieldConfig::validate`.
 5. Tests: parse + null/missing + overflow cases in `xml_parser.rs`, and the
    `as_arrow_type` conversion test in `config.rs`. Update the README's
@@ -174,8 +182,13 @@ cargo bench --bench parse_benchmark -- --baseline before 'parse_(tiny|small|wide
   never changes behavior, and each one is a claim about the engine: pair it
   with a test in `tests/integration_tests.rs` that holds the claim against a
   real parse.
-- `src/path_registry.rs` — integer path trie + `PathTracker`. Performance critical.
-- `src/xml_parser.rs` — event loops, builders, row finalization. Performance critical.
+- `src/plan.rs` — the compiled form of a config: path tree, tables, columns.
+- `src/lower_v1.rs` — the version 1 config rules, as a plan. **The only module
+  that knows them.**
+- `src/engine.rs` — follows a plan through a document; rows, index columns,
+  batches. Performance critical.
+- `src/columns.rs` — value buffers, conversion, Arrow builders. Performance critical.
+- `src/xml_parser.rs` — `Parser`, event loops, `BatchStream`. Performance critical.
 - `src/errors.rs` — structured errors + Python exception mapping.
 - `tests/` — integration tests (`common/` has shared macros/helpers).
 - `benches/parse_benchmark.rs` — criterion/CodSpeed benchmarks.

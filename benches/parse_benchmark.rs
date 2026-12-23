@@ -247,7 +247,7 @@ tables:
 
 /// Tiny document used to isolate the *fixed* per-parse setup cost.
 ///
-/// Every `Parser::new` call rebuilds the `PathRegistry` trie and re-validates the
+/// Every `Parser::new` call rebuilds the path tree and re-validates the
 /// `Config` before reading a single byte. On large documents this is amortized
 /// to nothing, but on a ~KB document it can dominate. By measuring a tiny parse
 /// and a small parse we have two points on `time = setup + rate·bytes` and can
@@ -498,9 +498,9 @@ fn bench_parse_xlarge(c: &mut Criterion) {
 
 /// Generates XML where each `<record>` has many distinct child element names.
 ///
-/// This stresses the path registry's child lookup: under a wide fan-out the
+/// This stresses the path tree's child lookup: under a wide fan-out the
 /// `record` trie node has `num_fields` siblings, so resolving each child name
-/// requires the registry to find one entry among many. The existing benches
+/// requires the lookup to find one entry among many. The existing benches
 /// all sit at low branching factor; this variant exercises the high-fan-out
 /// regime so changes to child-storage strategy can be validated against it.
 fn generate_wide_xml(num_records: usize, num_fields: usize) -> String {
