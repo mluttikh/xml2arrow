@@ -147,10 +147,8 @@ impl Parser {
     /// (empty `fields`), which never appear in any output.
     #[must_use]
     pub fn schema(&self, table: &str) -> Option<SchemaRef> {
-        let mut tables = self.inner.plan.tables.iter();
-        tables
-            .find(|tp| &*tp.name == table && !tp.is_structural())
-            .map(|tp| tp.schema.clone())
+        let table = self.output_table(table)?;
+        Some(self.inner.plan.tables[table].schema.clone())
     }
 
     /// Returns the schema of the config's unique output table — the table
@@ -179,15 +177,9 @@ impl Parser {
     /// Returns an error if XML parsing encounters invalid data, value
     /// conversion fails, or Arrow `RecordBatch` creation fails.
     pub fn parse(&self, reader: impl BufRead) -> Result<IndexMap<String, RecordBatch>> {
-        let mut reader = Reader::from_reader(reader);
-        self.configure_reader(&mut reader);
-        self.run_parse(&mut reader, |reader, engine| {
-            if self.inner.plan.options.reads_attributes {
-                process_xml_events::<_, true>(reader, engine)
-            } else {
-                process_xml_events::<_, false>(reader, engine)
-            }
-        })
+        let mut engine = self.collecting_engine();
+        self.read(reader, &mut engine)?;
+        engine.finish()
     }
 
     /// Parses XML from an in-memory byte slice into Arrow batches (zero-copy).
@@ -197,15 +189,9 @@ impl Parser {
     /// Returns an error if XML parsing encounters invalid data, value
     /// conversion fails, or Arrow `RecordBatch` creation fails.
     pub fn parse_slice(&self, xml: &[u8]) -> Result<IndexMap<String, RecordBatch>> {
-        let mut reader = Reader::from_reader(xml);
-        self.configure_reader(&mut reader);
-        self.run_parse(&mut reader, |reader, engine| {
-            if self.inner.plan.options.reads_attributes {
-                process_xml_events_slice::<true>(reader, engine)
-            } else {
-                process_xml_events_slice::<false>(reader, engine)
-            }
-        })
+        let mut engine = self.collecting_engine();
+        self.read_slice(xml, &mut engine)?;
+        engine.finish()
     }
 
     /// Parses XML from a streaming reader, yielding Arrow batches
@@ -466,20 +452,43 @@ impl Parser {
         }
     }
 
-    /// What `parse` and `parse_slice` share: everything but how events are read.
+    /// An engine that keeps all rows until it is asked for them.
+    pub(crate) fn collecting_engine(&self) -> Engine {
+        Engine::new(Arc::clone(&self.inner.plan), usize::MAX, usize::MAX)
+    }
+
+    /// Runs one document through `engine`.
     ///
-    /// Taking the event loop as a closure keeps each of them compiled for its
-    /// own reader, with or without the code for attributes.
-    fn run_parse<R>(
-        &self,
-        reader: &mut Reader<R>,
-        run_events: impl FnOnce(&mut Reader<R>, &mut Engine) -> Result<()>,
-    ) -> Result<IndexMap<String, RecordBatch>> {
-        let mut engine = Engine::new(Arc::clone(&self.inner.plan), usize::MAX, usize::MAX);
-        // The loop stops at the first error, with the reader still at the event
-        // that caused it. So the byte position can be added here, once.
-        run_events(reader, &mut engine).map_err(|e| e.with_position(reader.buffer_position()))?;
-        engine.finish()
+    /// The loop stops at the first error, with the reader still at the event
+    /// that caused it. So the byte position can be added here, once.
+    pub(crate) fn read(&self, xml: impl BufRead, engine: &mut Engine) -> Result<()> {
+        let mut reader = Reader::from_reader(xml);
+        self.configure_reader(&mut reader);
+        if self.inner.plan.options.reads_attributes {
+            process_xml_events::<_, true>(&mut reader, engine)
+        } else {
+            process_xml_events::<_, false>(&mut reader, engine)
+        }
+        .map_err(|e| e.with_position(reader.buffer_position()))
+    }
+
+    /// [`Parser::read`] for a document in memory, without copying each event.
+    pub(crate) fn read_slice(&self, xml: &[u8], engine: &mut Engine) -> Result<()> {
+        let mut reader = Reader::from_reader(xml);
+        self.configure_reader(&mut reader);
+        if self.inner.plan.options.reads_attributes {
+            process_xml_events_slice::<true>(&mut reader, engine)
+        } else {
+            process_xml_events_slice::<false>(&mut reader, engine)
+        }
+        .map_err(|e| e.with_position(reader.buffer_position()))
+    }
+
+    /// The position of an output table in the plan. Structural tables have no
+    /// output, so for them it is `None` too.
+    pub(crate) fn output_table(&self, name: &str) -> Option<usize> {
+        let mut tables = self.inner.plan.tables.iter();
+        tables.position(|table| &*table.name == name && !table.is_structural())
     }
 }
 

@@ -257,6 +257,9 @@ impl core::panic::unwind_safe::RefUnwindSafe for xml2arrow::errors::ConversionKi
 impl core::panic::unwind_safe::UnwindSafe for xml2arrow::errors::ConversionKind
 #[non_exhaustive] pub enum xml2arrow::errors::Error
 pub xml2arrow::errors::Error::Arrow(arrow_schema::error::ArrowError)
+pub xml2arrow::errors::Error::ColumnTooLarge
+pub xml2arrow::errors::Error::ColumnTooLarge::field: alloc::sync::Arc<str>
+pub xml2arrow::errors::Error::ColumnTooLarge::table: alloc::sync::Arc<str>
 pub xml2arrow::errors::Error::InvalidConfig
 pub xml2arrow::errors::Error::InvalidConfig::reason: xml2arrow::errors::ConfigIssue
 pub xml2arrow::errors::Error::Io(core::io::error::Error)
@@ -462,6 +465,9 @@ impl core::panic::unwind_safe::RefUnwindSafe for xml2arrow::config::DType
 impl core::panic::unwind_safe::UnwindSafe for xml2arrow::config::DType
 #[non_exhaustive] pub enum xml2arrow::Error
 pub xml2arrow::Error::Arrow(arrow_schema::error::ArrowError)
+pub xml2arrow::Error::ColumnTooLarge
+pub xml2arrow::Error::ColumnTooLarge::field: alloc::sync::Arc<str>
+pub xml2arrow::Error::ColumnTooLarge::table: alloc::sync::Arc<str>
 pub xml2arrow::Error::InvalidConfig
 pub xml2arrow::Error::InvalidConfig::reason: xml2arrow::errors::ConfigIssue
 pub xml2arrow::Error::Io(core::io::error::Error)
@@ -697,6 +703,8 @@ pub fn xml2arrow::Parser::parse_streaming<R, F>(&self, R, xml2arrow::BatchOption
 pub fn xml2arrow::Parser::schema(&self, &str) -> core::option::Option<arrow_schema::schema::SchemaRef>
 pub fn xml2arrow::Parser::single_table_schema(&self) -> xml2arrow::errors::Result<arrow_schema::schema::SchemaRef>
 pub fn xml2arrow::Parser::warnings(&self) -> alloc::vec::Vec<xml2arrow::lint::Lint>
+impl xml2arrow::Parser
+pub fn xml2arrow::Parser::session(&self, xml2arrow::SessionOptions) -> xml2arrow::errors::Result<xml2arrow::Session>
 impl core::clone::Clone for xml2arrow::Parser
 pub fn xml2arrow::Parser::clone(&self) -> Self
 impl core::marker::Freeze for xml2arrow::Parser
@@ -744,6 +752,39 @@ impl<R> core::marker::Unpin for xml2arrow::ReaderSource<R> where quick_xml::read
 impl<R> core::marker::UnsafeUnpin for xml2arrow::ReaderSource<R> where quick_xml::reader::Reader<R>: core::marker::UnsafeUnpin
 impl<R> core::panic::unwind_safe::RefUnwindSafe for xml2arrow::ReaderSource<R> where quick_xml::reader::Reader<R>: core::panic::unwind_safe::RefUnwindSafe
 impl<R> core::panic::unwind_safe::UnwindSafe for xml2arrow::ReaderSource<R> where quick_xml::reader::Reader<R>: core::panic::unwind_safe::UnwindSafe
+pub struct xml2arrow::Session
+impl xml2arrow::Session
+pub fn xml2arrow::Session::finish(self) -> xml2arrow::errors::Result<indexmap::map::IndexMap<alloc::string::String, arrow_array::record_batch::RecordBatch>>
+pub fn xml2arrow::Session::parse(&mut self, impl alloc::io::buf_read::BufRead) -> xml2arrow::errors::Result<()>
+pub fn xml2arrow::Session::parse_slice(&mut self, &[u8]) -> xml2arrow::errors::Result<()>
+pub fn xml2arrow::Session::schema(&self, &str) -> core::option::Option<arrow_schema::schema::SchemaRef>
+pub fn xml2arrow::Session::take(&mut self) -> xml2arrow::errors::Result<indexmap::map::IndexMap<alloc::string::String, arrow_array::record_batch::RecordBatch>>
+impl core::fmt::Debug for xml2arrow::Session
+pub fn xml2arrow::Session::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::Freeze for xml2arrow::Session
+impl core::marker::Send for xml2arrow::Session
+impl core::marker::Sync for xml2arrow::Session
+impl core::marker::Unpin for xml2arrow::Session
+impl core::marker::UnsafeUnpin for xml2arrow::Session
+impl core::panic::unwind_safe::RefUnwindSafe for xml2arrow::Session
+impl core::panic::unwind_safe::UnwindSafe for xml2arrow::Session
+#[non_exhaustive] pub struct xml2arrow::SessionOptions
+pub xml2arrow::SessionOptions::document_column: core::option::Option<alloc::string::String>
+impl xml2arrow::SessionOptions
+pub fn xml2arrow::SessionOptions::with_document_column(self, impl core::convert::Into<alloc::string::String>) -> Self
+impl core::clone::Clone for xml2arrow::SessionOptions
+pub fn xml2arrow::SessionOptions::clone(&self) -> xml2arrow::SessionOptions
+impl core::default::Default for xml2arrow::SessionOptions
+pub fn xml2arrow::SessionOptions::default() -> xml2arrow::SessionOptions
+impl core::fmt::Debug for xml2arrow::SessionOptions
+pub fn xml2arrow::SessionOptions::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::Freeze for xml2arrow::SessionOptions
+impl core::marker::Send for xml2arrow::SessionOptions
+impl core::marker::Sync for xml2arrow::SessionOptions
+impl core::marker::Unpin for xml2arrow::SessionOptions
+impl core::marker::UnsafeUnpin for xml2arrow::SessionOptions
+impl core::panic::unwind_safe::RefUnwindSafe for xml2arrow::SessionOptions
+impl core::panic::unwind_safe::UnwindSafe for xml2arrow::SessionOptions
 pub struct xml2arrow::SingleTableReader<'p, S>
 impl<'p, S: xml2arrow::EventSource> arrow_array::record_batch::RecordBatchReader for xml2arrow::SingleTableReader<'p, S>
 pub fn xml2arrow::SingleTableReader<'p, S>::schema(&self) -> arrow_schema::schema::SchemaRef

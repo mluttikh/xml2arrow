@@ -10,6 +10,8 @@
 //!   [`Parser::parse`] (any `BufRead`), [`Parser::parse_slice`] (zero-copy
 //!   over bytes), or [`Parser::parse_batches`] to stream batches instead of
 //!   collecting them.
+//! - [`Parser::session`] reads many documents into one set of tables, which for
+//!   small documents is several times faster than parsing each on its own.
 //! - The [`config`] module documents the mapping from XML paths to tables and
 //!   fields.
 //! - [`Config::lint`] and [`Parser::warnings`] report configurations that are
@@ -36,6 +38,8 @@ mod columns;
 mod engine;
 mod lower_v1;
 mod plan;
+mod session;
+pub use session::{Session, SessionOptions};
 mod xml_parser;
 // The two free functions are deprecated (see their notes); re-exporting them
 // is not itself a use worth warning about.

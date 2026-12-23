@@ -43,6 +43,12 @@ The converter operates in phases:
 3. **Finalization:** `Engine::finish` drains the columns into one
    `RecordBatch` per table, returned as an ordered `IndexMap`.
 
+A `Session` (`session.rs`) runs many documents through one engine, between
+`Engine::begin_document` and `end_document` or `undo_document`. Arrow builders
+cannot drop rows, so undoing closes them and sets the earlier rows aside
+(`Kept` in `columns.rs`). A document that parses pays nothing for that; keep it
+that way.
+
 **Row semantics (load-bearing):** a row of table T is finalized when a
 *configured* (in the path tree) direct child element of T's `xml_path` closes.
 Unknown elements never delimit rows. Parent-link `levels` columns are labels
@@ -93,6 +99,10 @@ Inside `process_xml_events`, `process_xml_events_slice`, `handle_event`, and
   in, and never whitespace written as CDATA or a character reference. Do not
   hand the option to quick-xml: it trims per event, which drops the spaces in
   `x &amp; y`.
+- In a `Session`, the tables equal those of the documents that parse on their
+  own, joined in order. A document that fails leaves nothing behind, whatever
+  the error, and still uses up its number. `error_on_unmatched_fields` is about
+  all documents together.
 - With `validate_attributes: false`, duplicate attributes concatenate — a
   documented trusted-input trade-off.
 - Boolean parsing trims whitespace and accepts `true/false/1/0/yes/no/on/off/t/f/y/n`
@@ -103,7 +113,7 @@ Inside `process_xml_events`, `process_xml_events_slice`, `handle_event`, and
 ## Public API & Compatibility
 
 Treat `src/lib.rs` re-exports as the public API; avoid breaking changes:
-`parse_xml`, `parse_xml_slice`, `Parser`, `Config`, `ConfigBuilder`,
+`parse_xml`, `parse_xml_slice`, `Parser`, `Session`, `SessionOptions`, `Config`, `ConfigBuilder`,
 `TableConfig`, `TableConfigBuilder`, `FieldConfig`, `FieldConfigBuilder`,
 `ParserOptions`, `DType`, `Lint`, `Error`, `Result`, and the
 `config_from_yaml!` macro.
@@ -135,7 +145,9 @@ later config format can spell them with another key. Read them through
   `src/errors.rs`.
 - `tests/random_corpus.rs` holds 2,000 generated configs to recorded outcomes,
   error text included. A change there is a change in behavior: re-record it
-  (see its module docs) only if that is the intent.
+  (see its module docs) only if that is the intent. It also holds sessions to
+  separate parses of the same documents.
+- `tests/sessions.rs` covers what is specific to `Session`.
 - The full suite runs in seconds — run it often.
 
 ## Performance Verification (required when touching the parser)
@@ -189,6 +201,7 @@ cargo bench --bench parse_benchmark -- --baseline before 'parse_(tiny|small|wide
   batches. Performance critical.
 - `src/columns.rs` — value buffers, conversion, Arrow builders. Performance critical.
 - `src/xml_parser.rs` — `Parser`, event loops, `BatchStream`. Performance critical.
+- `src/session.rs` — `Session`: many documents in one set of tables.
 - `src/errors.rs` — structured errors + Python exception mapping.
 - `tests/` — integration tests (`common/` has shared macros/helpers).
 - `benches/parse_benchmark.rs` — criterion/CodSpeed benchmarks.

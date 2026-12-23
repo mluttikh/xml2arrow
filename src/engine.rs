@@ -1,4 +1,4 @@
-//! Carries out a [`Plan`] on one document.
+//! Carries out a [`Plan`] on a document, or on one document after another.
 //!
 //! The engine is told what the document contains, one step at a time: an
 //! element opened, some text, an element closed. It keeps its place in the
@@ -11,12 +11,14 @@
 
 use std::sync::Arc;
 
-use arrow::array::{ArrayRef, RecordBatch, UInt32Builder};
+use arrow::array::{ArrayBuilder, ArrayRef, AsArray, RecordBatch, UInt32Builder};
+use arrow::datatypes::{DataType, Field, Schema, SchemaRef};
+use arrow::error::ArrowError;
 use indexmap::IndexMap;
 
-use crate::columns::{Column, invalid};
+use crate::columns::{Column, Kept, MAX_TEXT_BYTES, invalid};
 use crate::errors::{Error, ParseKind, Result, UnmatchedField};
-use crate::plan::{Node, NodeId, Options, Plan};
+use crate::plan::{Node, NodeId, Options, Plan, TablePlan};
 
 /// Upper bound on `max_bytes_per_batch`.
 ///
@@ -28,7 +30,7 @@ use crate::plan::{Node, NodeId, Options, Plan};
 /// row has been appended: the other half is room for that last row. A single
 /// row with more than about 1 GiB in one column still panics, here and when
 /// collecting everything.
-const MAX_BATCH_BYTES_CEILING: usize = (i32::MAX / 2) as usize;
+const MAX_BATCH_BYTES_CEILING: usize = MAX_TEXT_BYTES / 2;
 
 pub(crate) struct Engine {
     plan: Arc<Plan>,
@@ -48,6 +50,12 @@ pub(crate) struct Engine {
     /// one row. Nobody takes it when collecting everything, and then it means
     /// nothing.
     full_table: Option<usize>,
+    /// [`MAX_TEXT_BYTES`]. A field, because no test can fill 2 GiB.
+    max_text_bytes: usize,
+    /// Whether a document of a session has begun and not yet ended.
+    in_document: bool,
+    /// Whether any document of a session was completed.
+    any_document: bool,
 }
 
 struct Table {
@@ -57,13 +65,31 @@ struct Table {
     /// The leading index columns, aligned with [`TablePlan::counters`].
     ///
     /// [`TablePlan::counters`]: crate::plan::TablePlan::counters
-    indexes: Vec<UInt32Builder>,
+    indexes: Vec<Index>,
     /// Always zero for a structural table, so that it is never flushed.
     rows_in_batch: usize,
     /// The length of the values in the batch. Not the memory they take: short
     /// and missing values cost more than this says, and `max_rows_per_batch`
     /// is what bounds those.
     bytes_in_batch: usize,
+    /// `rows_in_batch` and `bytes_in_batch` when the document began.
+    before_document: (usize, usize),
+    /// Only in a session that asked for it.
+    document_column: Option<Box<DocumentColumn>>,
+}
+
+#[derive(Default)]
+struct Index {
+    rows: UInt32Builder,
+    kept: Kept,
+}
+
+/// The leading column with the number of the document each row came from.
+struct DocumentColumn {
+    /// The table's schema with this column in front.
+    schema: SchemaRef,
+    /// Filled when a document ends, so undoing one does not concern it.
+    numbers: UInt32Builder,
 }
 
 impl Engine {
@@ -81,19 +107,123 @@ impl Engine {
                 .iter()
                 .map(|table| Table {
                     row: 0,
-                    indexes: table
-                        .counters
-                        .iter()
-                        .map(|_| UInt32Builder::new())
-                        .collect(),
+                    indexes: table.counters.iter().map(|_| Index::default()).collect(),
                     rows_in_batch: 0,
                     bytes_in_batch: 0,
+                    before_document: (0, 0),
+                    document_column: None,
                 })
                 .collect(),
             max_rows_per_batch: max_rows_per_batch.max(1),
             max_bytes_per_batch: max_bytes_per_batch.clamp(1, MAX_BATCH_BYTES_CEILING),
             full_table: None,
+            max_text_bytes: MAX_TEXT_BYTES,
+            in_document: false,
+            any_document: false,
             plan,
+        }
+    }
+
+    // --- Several documents ---
+    //
+    // A single document needs none of this: a new engine is at the start of one,
+    // and it is thrown away if the document fails.
+
+    /// Puts a column called `name` in front of every table, for the document
+    /// numbers. `Err` is the table that already has a column of that name.
+    pub fn add_document_column(&mut self, name: &str) -> std::result::Result<(), Arc<str>> {
+        for (table, plan) in self.tables.iter_mut().zip(&self.plan.tables) {
+            if plan.is_structural() {
+                continue;
+            }
+            if plan.schema.column_with_name(name).is_some() {
+                return Err(Arc::clone(&plan.name));
+            }
+            let first = Arc::new(Field::new(name, DataType::UInt32, false));
+            let fields = std::iter::once(first).chain(plan.schema.fields().iter().cloned());
+            table.document_column = Some(Box::new(DocumentColumn {
+                schema: Arc::new(Schema::new(fields.collect::<Vec<_>>())),
+                numbers: UInt32Builder::new(),
+            }));
+        }
+        Ok(())
+    }
+
+    /// Goes to the start of the next document. Its rows are added to those of
+    /// the documents before it.
+    pub fn begin_document(&mut self) {
+        // Still in one: reading it panicked and the caller caught that. Its
+        // rows would otherwise pass for rows of the document before it.
+        if self.in_document {
+            self.undo_document();
+        }
+        self.in_document = true;
+        self.current = NodeId::ROOT;
+        self.parents.clear();
+        for column in &mut self.columns {
+            column.begin_document();
+        }
+        for table in &mut self.tables {
+            table.row = 0;
+            table.before_document = (table.rows_in_batch, table.bytes_in_batch);
+        }
+    }
+
+    /// Accepts the document. `number` goes into the document column, if there
+    /// is one.
+    ///
+    /// Fails if the rows cannot be put in a batch. The caller then undoes the
+    /// document, as after any other error. Leaving it to [`Engine::flush`]
+    /// would lose the rows of all documents.
+    pub fn end_document(&mut self, number: u32) -> Result<()> {
+        let added = |table: &Table| table.rows_in_batch - table.before_document.0;
+        for (table, plan) in self.tables.iter().zip(&self.plan.tables) {
+            if added(table) > 0 && plan.counters.contains(&None) {
+                // What `RecordBatch::try_new` says about it.
+                let reason = "all columns in a record batch must have the same length";
+                let reason = ArrowError::InvalidArgumentError(reason.to_string());
+                return Err(batch_error(plan, &reason).into());
+            }
+        }
+        for table in &mut self.tables {
+            let rows = added(table);
+            if let Some(column) = &mut table.document_column {
+                column.numbers.append_value_n(number, rows);
+            }
+        }
+        self.in_document = false;
+        self.any_document = true;
+        Ok(())
+    }
+
+    /// Removes everything the document has added so far.
+    #[cold]
+    #[inline(never)]
+    pub fn undo_document(&mut self) {
+        self.in_document = false;
+        for (table, plan) in self.tables.iter_mut().zip(&self.plan.tables) {
+            let (rows, bytes) = table.before_document;
+            // Also if no row was completed: one may have failed halfway, with
+            // values in some of its columns.
+            for column in &mut self.columns[plan.columns.clone()] {
+                column.undo_document(rows);
+            }
+            for (index, counter) in table.indexes.iter_mut().zip(&plan.counters) {
+                // The column of a level without a table is always empty.
+                if counter.is_some() {
+                    index.undo_document(rows);
+                }
+            }
+            table.rows_in_batch = rows;
+            table.bytes_in_batch = bytes;
+        }
+    }
+
+    /// The schema of a table's batches.
+    pub fn schema(&self, table: usize) -> &SchemaRef {
+        match &self.tables[table].document_column {
+            Some(column) => &column.schema,
+            None => &self.plan.tables[table].schema,
         }
     }
 
@@ -201,6 +331,11 @@ impl Engine {
         // Nobody reads the values of a structural table, and it is never
         // flushed, so storing them would grow without bound.
         if !plan.is_structural() {
+            // The sum over all columns, which is cheap, says when it is time to
+            // look at each of them. Half the limit leaves room for this row.
+            if self.tables[table].bytes_in_batch > self.max_text_bytes / 2 {
+                self.check_text_fits(table)?;
+            }
             for (index, counter) in plan.counters.iter().enumerate() {
                 let Some(counter) = *counter else { continue };
                 // Checked, because a wrapped index would silently link rows to
@@ -208,7 +343,7 @@ impl Engine {
                 let Ok(row) = u32::try_from(self.tables[counter].row) else {
                     return Err(self.row_index_overflow(counter));
                 };
-                self.tables[table].indexes[index].append_value(row);
+                self.tables[table].indexes[index].rows.append_value(row);
             }
 
             let max_value_bytes = self.plan.options.max_value_bytes;
@@ -256,17 +391,24 @@ impl Engine {
         let plan = &self.plan.tables[table];
         let state = &mut self.tables[table];
         let columns = &mut self.columns[plan.columns.clone()];
-        let mut arrays: Vec<ArrayRef> = Vec::with_capacity(state.indexes.len() + columns.len());
-        for index in &mut state.indexes {
-            arrays.push(Arc::new(index.finish()));
+        let mut arrays: Vec<ArrayRef> = Vec::with_capacity(1 + state.indexes.len() + columns.len());
+        let mut schema = &plan.schema;
+        if let Some(column) = &mut state.document_column {
+            schema = &column.schema;
+            arrays.push(Arc::new(column.numbers.finish()));
         }
-        arrays.extend(columns.iter_mut().map(Column::finish));
+        for index in &mut state.indexes {
+            arrays.push(index.kept.join(Arc::new(index.rows.finish()))?);
+        }
+        for column in columns.iter_mut() {
+            arrays.push(column.finish()?);
+        }
 
         if more_rows_expected {
             let rows = state.rows_in_batch;
             let bytes = state.bytes_in_batch / columns.len().max(1);
             for index in &mut state.indexes {
-                *index = UInt32Builder::with_capacity(rows);
+                index.rows = UInt32Builder::with_capacity(rows);
             }
             for column in columns {
                 column.reserve(rows, bytes);
@@ -275,14 +417,7 @@ impl Engine {
         state.rows_in_batch = 0;
         state.bytes_in_batch = 0;
 
-        Ok(
-            RecordBatch::try_new(plan.schema.clone(), arrays).map_err(|e| {
-                arrow::error::ArrowError::InvalidArgumentError(format!(
-                    "Failed to create RecordBatch for table with name {} and XML path {}: {}",
-                    plan.name, plan.path, e
-                ))
-            })?,
-        )
+        Ok(RecordBatch::try_new(schema.clone(), arrays).map_err(|e| batch_error(plan, &e))?)
     }
 
     /// Everything that was collected, one batch per table, in config order.
@@ -290,17 +425,36 @@ impl Engine {
         // First, because an error about the config is worth more than batches
         // with columns that are empty for no visible reason.
         self.check_unmatched()?;
+        self.take(false)
+    }
+
+    /// What several documents gave, since the last [`Engine::take`].
+    ///
+    /// If all of them failed, nothing is said about unmatched fields: the caller
+    /// has had an error for each, and those are the ones to look at.
+    pub fn finish_documents(mut self) -> Result<IndexMap<String, RecordBatch>> {
+        if self.any_document {
+            self.check_unmatched()?;
+        }
+        self.take(false)
+    }
+
+    /// Hands out the rows of every table.
+    pub fn take(&mut self, more_rows_expected: bool) -> Result<IndexMap<String, RecordBatch>> {
         let plan = Arc::clone(&self.plan);
         plan.tables
             .iter()
             .enumerate()
             .filter(|(_, table)| !table.is_structural())
-            .map(|(index, table)| Ok((table.name.to_string(), self.flush(index, false)?)))
+            .map(|(index, table)| {
+                let batch = self.flush(index, more_rows_expected)?;
+                Ok((table.name.to_string(), batch))
+            })
             .collect()
     }
 
     /// Under `error_on_unmatched_fields`, fails if a column found nothing in
-    /// the whole document. Names all of them, so that a broken config takes one
+    /// anything that was read. Names all of them, so that a broken config takes one
     /// round to fix.
     pub fn check_unmatched(&self) -> Result<()> {
         if !self.plan.options.error_on_unmatched_fields {
@@ -358,6 +512,23 @@ impl Engine {
         invalid(plan, value, kind).with_row(self.tables[plan.table].row)
     }
 
+    /// Fails if the row that just ended would take a column past the text it can
+    /// hold. Not marked cold: above half the limit it runs for every row.
+    #[inline(never)]
+    fn check_text_fits(&self, table: usize) -> Result<()> {
+        let plan = &self.plan.tables[table];
+        for index in plan.columns.clone() {
+            let column = &self.columns[index];
+            if column.is_text() && column.text_bytes() + column.value.len() > self.max_text_bytes {
+                return Err(Error::ColumnTooLarge {
+                    table: Arc::clone(&plan.name),
+                    field: Arc::from(self.plan.columns[index].field.name().as_str()),
+                });
+            }
+        }
+        Ok(())
+    }
+
     #[cold]
     #[inline(never)]
     fn row_index_overflow(&self, table: usize) -> Error {
@@ -365,6 +536,28 @@ impl Engine {
             table: Arc::clone(&self.plan.tables[table].name),
         }
     }
+}
+
+impl Index {
+    fn undo_document(&mut self, rows: usize) {
+        let keep = rows - self.kept.rows();
+        if self.rows.len() == keep {
+            return;
+        }
+        let all: ArrayRef = Arc::new(self.rows.finish());
+        if let Some(copy) = self.kept.cut(&all, keep) {
+            self.rows.append_array(copy.as_primitive());
+        }
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn batch_error(table: &TablePlan, reason: &ArrowError) -> ArrowError {
+    ArrowError::InvalidArgumentError(format!(
+        "Failed to create RecordBatch for table with name {} and XML path {}: {reason}",
+        table.name, table.path
+    ))
 }
 
 #[cfg(test)]
@@ -407,6 +600,76 @@ tables:
         let err = item(&mut engine, b"2").unwrap_err();
         assert!(matches!(err, Error::RowIndexOverflow { .. }));
         assert!(err.to_string().contains("items"));
+    }
+
+    fn text_plan() -> Arc<Plan> {
+        Arc::new(lower(&config_from_yaml!(
+            r#"
+tables:
+  - name: items
+    xml_path: /data
+    levels: []
+    fields:
+      - {name: a, xml_path: /data/item/v, data_type: Utf8}
+      - {name: n, xml_path: /data/item/n, data_type: Int32, nullable: true}
+"#
+        )))
+    }
+
+    #[test]
+    fn a_column_out_of_room_for_text_is_an_error_and_not_a_panic() {
+        let mut engine = Engine::new(text_plan(), usize::MAX, usize::MAX);
+        engine.max_text_bytes = 10;
+        engine.begin_document();
+        engine.open(b"data").unwrap();
+        item(&mut engine, b"12345678").unwrap();
+        // Exactly full is fine.
+        item(&mut engine, b"90").unwrap();
+        engine.close().unwrap();
+        engine.end_document(0).unwrap();
+
+        engine.begin_document();
+        engine.open(b"data").unwrap();
+        item(&mut engine, b"").unwrap();
+        let err = item(&mut engine, b"x").unwrap_err();
+        assert!(
+            matches!(&err, Error::ColumnTooLarge { table, field }
+                if &**table == "items" && &**field == "a"),
+            "{err:?}"
+        );
+        engine.undo_document();
+
+        // Taking the tables makes room, and the document then fits.
+        assert_eq!(engine.take(true).unwrap()["items"].num_rows(), 2);
+        engine.begin_document();
+        engine.open(b"data").unwrap();
+        item(&mut engine, b"x").unwrap();
+        engine.close().unwrap();
+        engine.end_document(1).unwrap();
+        assert_eq!(engine.finish_documents().unwrap()["items"].num_rows(), 1);
+    }
+
+    #[test]
+    fn text_kept_from_before_an_undone_document_counts_towards_the_limit() {
+        let mut engine = Engine::new(text_plan(), usize::MAX, usize::MAX);
+        engine.max_text_bytes = 10;
+        engine.begin_document();
+        engine.open(b"data").unwrap();
+        for _ in 0..4 {
+            item(&mut engine, b"12").unwrap();
+        }
+        engine.end_document(0).unwrap();
+        // One small row, so the four before it are kept and not copied.
+        engine.begin_document();
+        engine.open(b"data").unwrap();
+        item(&mut engine, b"1").unwrap();
+        engine.undo_document();
+        assert_eq!(engine.tables[0].bytes_in_batch, 8);
+
+        engine.begin_document();
+        engine.open(b"data").unwrap();
+        let err = item(&mut engine, b"345").unwrap_err();
+        assert!(matches!(err, Error::ColumnTooLarge { .. }));
     }
 
     #[test]

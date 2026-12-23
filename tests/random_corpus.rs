@@ -10,6 +10,9 @@
 //!   tables and for errors.
 //! - **Driver parity**: the buffered, zero-copy and streaming entry points agree.
 //!
+//! A second test reads the documents of each case in one session, and holds that
+//! to the separate parses.
+//!
 //! The recording is what makes it possible to replace the engine. A new one must
 //! reproduce it, and the old one does not have to stay in the tree to compare
 //! against.
@@ -39,9 +42,11 @@ use std::fmt::Write;
 use std::fs;
 use std::path::Path;
 
-use arrow::array::RecordBatch;
+use arrow::array::{Array, AsArray, RecordBatch};
+use arrow::compute::concat_batches;
+use arrow::datatypes::UInt32Type;
 use indexmap::IndexMap;
-use xml2arrow::{Config, Error, Parser};
+use xml2arrow::{Config, Error, Parser, Session, SessionOptions};
 
 #[path = "common/snapshot.rs"]
 mod snapshot;
@@ -141,6 +146,87 @@ fn random_corpus_output_is_unchanged() {
         changed.len(),
         CASES as usize * DOCUMENTS_PER_CASE,
         first_few(&details)
+    );
+}
+
+/// A session gives the tables of the documents that parse on their own, one below
+/// the other, and for each of the others the error it gives on its own.
+#[test]
+fn sessions_match_separate_parses() {
+    const UNMATCHED: &str = "error_on_unmatched_fields: true";
+
+    let (mut failed, mut added) = (0, 0);
+    for number in 0..CASES {
+        let mut case = Case::generate(number);
+        // The one option that means something else in a session.
+        case.config = case.config.replace(UNMATCHED, "trim_text: false");
+        let Ok(parser) = compile(&case.config) else {
+            continue;
+        };
+        let options = SessionOptions::default().with_document_column("document");
+        let mut numbered = parser.session(options).unwrap();
+        let mut plain = parser.session(SessionOptions::default()).unwrap();
+        let mut taken: Option<IndexMap<String, RecordBatch>> = None;
+        let mut expected: Vec<(u32, IndexMap<String, RecordBatch>)> = Vec::new();
+
+        // Twice, so that rows follow the ones that were undone more often.
+        let documents = case.documents.iter().chain(&case.documents);
+        for (index, xml) in documents.enumerate() {
+            let in_session = |session: &mut Session| {
+                let result = if index % 2 == 0 {
+                    session.parse_slice(xml.as_bytes())
+                } else {
+                    session.parse(xml.as_bytes())
+                };
+                result.map_err(|error| Outcome::of_error(&error).text)
+            };
+            let outcomes = [in_session(&mut numbered), in_session(&mut plain)];
+            let alone = parser.parse_slice(xml.as_bytes());
+            let error = alone.as_ref().map(|_| ());
+            let error = error.map_err(|error| Outcome::of_error(error).text);
+            for outcome in outcomes {
+                let place = describe(number, index % DOCUMENTS_PER_CASE, &case, "in a session");
+                assert_eq!(outcome, error, "{place}");
+            }
+            match alone {
+                Ok(tables) => expected.push((index as u32, tables)),
+                Err(_) => failed += 1,
+            }
+            // Somewhere in the middle, and after a failure as often as not.
+            if index as u64 == number % 12 {
+                taken = Some(plain.take().unwrap());
+            }
+        }
+        added += expected.len();
+
+        let numbered = numbered.finish().unwrap();
+        let rest = plain.finish().unwrap();
+        for (name, batch) in &numbered {
+            let context = format!("case {number}, table {name}\n{}", case.config);
+            let schema = parser.schema(name).unwrap();
+            let alone: Vec<&RecordBatch> = expected.iter().map(|(_, t)| &t[name]).collect();
+            let alone = snapshot_batch(name, &concat_batches(&schema, alone).unwrap());
+
+            let documents: Vec<u32> = expected
+                .iter()
+                .flat_map(|(index, tables)| vec![*index; tables[name].num_rows()])
+                .collect();
+            let column = batch.column(0).as_primitive::<UInt32Type>();
+            assert_eq!(column.values(), documents.as_slice(), "{context}");
+            assert_eq!(column.null_count(), 0);
+
+            let mut without = batch.clone();
+            without.remove_column(0);
+            assert_eq!(snapshot_batch(name, &without), alone, "{context}");
+
+            let parts = [&taken.as_ref().unwrap()[name], &rest[name]];
+            let parts = concat_batches(&schema, parts).unwrap();
+            assert_eq!(snapshot_batch(name, &parts), alone, "{context}");
+        }
+    }
+    assert!(
+        failed > 500 && added > 5000,
+        "{failed} failed, {added} added"
     );
 }
 
