@@ -43,5 +43,11 @@ harness = false
 [profile.bench]
 debug = true
 
+# By default the compiler divides a crate into parts and optimizes each on its own.
+# Adding a file changes the division, which has made code that nobody touched up to
+# 9% slower. As one part, a benchmark compares the code and nothing else.
+[profile.bench.package.xml2arrow]
+codegen-units = 1
+
 [profile.release]
 debug = true
