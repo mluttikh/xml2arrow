@@ -23,7 +23,7 @@ pub(crate) enum Start {
     Row(usize),
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(crate) enum Step {
     Element {
         /// `None` is `*`.
@@ -35,13 +35,13 @@ pub(crate) enum Step {
 }
 
 /// `[@attribute='value']`
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(crate) struct Condition {
     pub attribute: Name,
     pub value: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(crate) struct Name {
     /// The URI. `None` matches the name in any namespace.
     pub namespace: Option<Arc<str>>,
