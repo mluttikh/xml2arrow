@@ -20,6 +20,7 @@
 //!   fields.
 //! - [`Config::lint`] and [`Parser::warnings`] report configurations that are
 //!   valid but commonly surprising. The library never prints; hosts log them.
+//! - [`tools`] helps to write a version 2 config, and to move to it from version 1.
 //! - [`Error`] is the failure surface. Value-level errors carry the row and
 //!   byte offset where the problem was found.
 
@@ -38,22 +39,19 @@ pub use errors::{Error, Result};
 pub mod lint;
 pub use lint::Lint;
 
-#[cfg_attr(not(test), expect(dead_code))]
 mod check;
 mod columns;
-#[cfg_attr(not(test), expect(dead_code))]
 mod describe;
-#[cfg_attr(not(test), expect(dead_code))]
 mod diff;
 mod engine;
 mod lower_v1;
 mod lower_v2;
 mod mapping;
-#[cfg_attr(not(test), expect(dead_code))]
 mod migrate;
 mod plan;
 mod session;
 mod times;
+pub mod tools;
 pub use session::{Session, SessionOptions};
 mod xml_parser;
 // The two free functions are deprecated (see their notes); re-exporting them

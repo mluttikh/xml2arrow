@@ -642,10 +642,13 @@ mod tests {
                     }
                     Err(error) => {
                         failed += 1;
+                        let is_read = new.parse_slice(xml.as_bytes()).is_ok();
                         if is_about_whitespace(error, &config) {
-                            accepted += usize::from(new.parse_slice(xml.as_bytes()).is_ok());
-                            continue;
+                            accepted += usize::from(is_read);
+                        } else {
+                            assert!(!is_read, "{error}\n{context}");
                         }
+                        continue;
                     }
                 }
                 let found = diff(&old, &new, xml.as_bytes()).unwrap();
@@ -684,7 +687,11 @@ mod tests {
             if let Ok(converted) = migrate(&config) {
                 assert_eq!(converted.notes, []);
                 let (old, new) = (Parser::new(&config).unwrap(), new_parser(&converted.yaml));
-                assert_eq!(diff(&old, &new, &xml).unwrap(), [], "{}", case.display());
+                if old.parse_slice(&xml).is_ok() {
+                    assert_eq!(diff(&old, &new, &xml).unwrap(), [], "{}", case.display());
+                } else {
+                    assert!(new.parse_slice(&xml).is_err(), "{}", case.display());
+                }
                 count += 1;
             }
         }
