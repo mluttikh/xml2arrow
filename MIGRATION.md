@@ -2,6 +2,9 @@
 
 > **0.20.1** corrects two behaviors. Check them if you use `trim_text`, or have
 > a `version` key in a config; see [Changes in 0.20.1](#changes-in-0201).
+>
+> **0.21.0** is faster and needs no changes; two corner cases differ, see
+> [Changes in 0.21.0](#changes-in-0210).
 
 0.20 is the one release before 1.0 that asks for source changes. They are
 mechanical, and they are what lets every later release add configuration keys,
@@ -305,3 +308,16 @@ example, rename it. Other unknown keys are still ignored.
 ### `config_from_yaml!` needs no other dependency
 
 The macro used to compile only in a crate that depended on `yaml_serde` itself.
+
+## Changes in 0.21.0
+
+A config is now compiled into a plan when the parser is created, and a new
+engine follows that plan through the document. Configs, output, error messages
+and the public API stay as they were, except in two corner cases:
+
+- **An element literally named `<@id>`** no longer fills a field whose path ends
+  in `/@id`. Only the attribute does. Such a name is not well-formed XML, but the
+  reader lets it through.
+- **`RowIndexOverflow`** is raised only when a table counts past what its index
+  column can hold. Before, a table with more than 4,294,967,296 rows in one parent
+  could raise it even if no `levels` column used that count.
