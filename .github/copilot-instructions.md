@@ -14,10 +14,10 @@ pass. Rust, edition 2024; `quick-xml` events in, `arrow` builders out; YAML
 ## Non-negotiable rules
 
 1. **Hot path is allocation-free.** Inside `process_xml_events`,
-   `process_xml_events_slice`, `handle_event`, `close_element`,
-   `PathTracker::enter`, `set_field_value_for_node`: no cloning, no heap
-   allocation (except Arrow builder appends), no string-keyed lookups — use
-   `PathNodeId`. Outline rare/error paths with `#[cold]`/`#[inline(never)]`;
+   `process_xml_events_slice`, `handle_event`, and in `engine.rs`
+   `Engine::{open, text, close, end_row}`: no cloning, no heap allocation
+   (except Arrow builder appends), no string lookups beyond the element's own
+   name — use `NodeId` and column numbers. Outline rare/error paths with `#[cold]`/`#[inline(never)]`;
    code-size growth in `handle_event` has caused >10% regressions.
 2. **Errors are structured.** Use `Error`/`ParseKind`/`ConfigIssue` in
    `errors.rs`. Any new `Error` variant MUST update `From<Error> for PyErr`

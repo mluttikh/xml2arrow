@@ -351,7 +351,7 @@ impl Config {
     /// order: the exact set whose closing tags finalize a row of the table at
     /// that path (`close_element` in `xml_parser.rs`).
     ///
-    /// Mirrors the registry's view rather than the config's: intermediate
+    /// Mirrors the path tree's view rather than the config's: intermediate
     /// segments of a deep field path (`/a/b/c` contributes `b` to a table at
     /// `/a`) are trie nodes too, and a nested *table's* path counts as well,
     /// because closing its element also ends the parent's row. So does a

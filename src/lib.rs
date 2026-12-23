@@ -32,7 +32,10 @@ pub use errors::{Error, Result};
 pub mod lint;
 pub use lint::Lint;
 
-mod path_registry;
+mod columns;
+mod engine;
+mod lower_v1;
+mod plan;
 mod xml_parser;
 // The two free functions are deprecated (see their notes); re-exporting them
 // is not itself a use worth warning about.
