@@ -89,7 +89,10 @@ Inside `process_xml_events`, `process_xml_events_slice`, `handle_event`, and
   guard still allows `<v/><v>2</v>`. Numerics/booleans: empty stays missing.
 - A repeated value-bearing occurrence of a field's element in one row raises
   `ParseKind::DuplicateValue` (never concatenate). A value-less repeat
-  (`<v/><v>2</v>`) is fine.
+  (`<v/><v>2</v>`) is fine. The same holds for attributes, on a repeated element
+  or as `id` and `x:id` on one.
+- A namespace declaration (`xmlns:id="..."`) is not an attribute, unless
+  `strip_namespaces` is off and a path names it in full.
 - Character references (`&#66;`) are resolved; an unresolvable entity in a
   captured field raises `ParseKind::UnresolvedEntity`; entities outside
   captured fields are ignored.
@@ -103,8 +106,8 @@ Inside `process_xml_events`, `process_xml_events_slice`, `handle_event`, and
   own, joined in order. A document that fails leaves nothing behind, whatever
   the error, and still uses up its number. `error_on_unmatched_fields` is about
   all documents together.
-- With `validate_attributes: false`, duplicate attributes concatenate — a
-  documented trusted-input trade-off.
+- With `validate_attributes: false`, the very same attribute written twice on
+  one element concatenates — a documented trusted-input trade-off.
 - Boolean parsing trims whitespace and accepts `true/false/1/0/yes/no/on/off/t/f/y/n`
   case-insensitively; numeric parsing does not trim (that's `trim_text`'s job).
 - Tables with an empty `fields` list are structural only and excluded from

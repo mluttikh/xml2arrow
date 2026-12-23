@@ -254,6 +254,9 @@ impl Engine {
         }
         if let Some(table) = node.restarts {
             self.tables[table].row = 0;
+            for &column in &*node.renews {
+                self.columns[column].clear_value();
+            }
         }
         Ok(!node.attributes.is_empty())
     }
@@ -267,9 +270,29 @@ impl Engine {
 
     /// The value of an attribute found with [`Engine::attribute`]. Never
     /// trimmed: `trim_text` is about text.
+    ///
+    /// If the path already gave this row a value, nothing is stored and a column
+    /// that has it is returned. An empty value does not count, because nothing
+    /// would be joined to it.
     #[inline]
-    pub fn attribute_value(&mut self, attribute: NodeId, value: &[u8]) {
-        for &column in self.plan.nodes[attribute.index()].text.iter() {
+    #[must_use]
+    pub fn attribute_value(&mut self, attribute: NodeId, value: &[u8]) -> Option<usize> {
+        for &index in &*self.plan.nodes[attribute.index()].text {
+            let column = &mut self.columns[index];
+            // One table owns all columns that read a node, so they have a value
+            // or not together.
+            if !column.value.is_empty() {
+                return Some(index);
+            }
+            column.push(value, self.plan.options.max_value_bytes);
+        }
+        None
+    }
+
+    /// Adds to the value an attribute's path already gave this row.
+    #[cold]
+    pub fn join_attribute_value(&mut self, attribute: NodeId, value: &[u8]) {
+        for &column in &*self.plan.nodes[attribute.index()].text {
             self.columns[column].push(value, self.plan.options.max_value_bytes);
         }
     }
@@ -485,7 +508,7 @@ impl Engine {
 
     #[cold]
     #[inline(never)]
-    fn duplicate_value(&self, column: usize) -> Error {
+    pub fn duplicate_value(&self, column: usize) -> Error {
         self.mid_row_error(
             column,
             &self.columns[column].value,

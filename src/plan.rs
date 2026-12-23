@@ -97,6 +97,9 @@ pub(crate) struct Node {
     pub present: ColumnList,
     /// The table whose row counter starts again at zero.
     pub restarts: Option<usize>,
+    /// Columns of that table that read an attribute of this very element. A
+    /// value left over from the previous one belongs to no row and is dropped.
+    pub renews: ColumnList,
     /// The table of which a row is complete.
     pub ends_row: Option<usize>,
     /// Whether the parse is done after this element.
