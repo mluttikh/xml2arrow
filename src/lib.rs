@@ -35,6 +35,8 @@ pub mod lint;
 pub use lint::Lint;
 
 mod columns;
+#[cfg_attr(not(test), expect(dead_code))]
+mod diff;
 mod engine;
 mod lower_v1;
 #[cfg_attr(not(test), expect(dead_code))]
@@ -42,6 +44,8 @@ mod lower_v2;
 // Nothing uses it outside the tests until it can be turned into a plan.
 #[cfg_attr(not(test), expect(dead_code))]
 mod mapping;
+#[cfg_attr(not(test), expect(dead_code))]
+mod migrate;
 mod plan;
 mod session;
 mod times;
