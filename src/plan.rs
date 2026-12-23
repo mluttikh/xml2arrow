@@ -15,8 +15,7 @@ use std::sync::Arc;
 use arrow::datatypes::{FieldRef, SchemaRef};
 use fxhash::FxHashMap;
 
-use crate::config::DType;
-use crate::mapping::{OnRepeat, Whitespace};
+use crate::mapping::{Info, OnRepeat, Type, Whitespace};
 
 /// Everything `Parser::new` compiles, immutable and shared by all its parses.
 pub(crate) struct Plan {
@@ -73,7 +72,8 @@ pub(crate) struct ColumnPlan {
     /// The configured path, for error messages.
     pub path: String,
     pub table: usize,
-    pub data_type: DType,
+    /// Only version 2 has more than a plain type.
+    pub data_type: Type,
     pub nullable: bool,
     pub scale: Option<f64>,
     pub offset: Option<f64>,
@@ -148,6 +148,14 @@ impl NodeId {
 }
 
 impl Plan {
+    /// Whether the reader has to say where in the document it is.
+    #[inline]
+    pub fn tracks_position(&self) -> bool {
+        self.mapped
+            .as_ref()
+            .is_some_and(|mapped| mapped.tracks_position)
+    }
+
     /// The node, or `None` for [`NodeId::UNKNOWN`]. One bounds check answers
     /// both whether the element is known and where its node is.
     #[inline]
@@ -168,6 +176,11 @@ pub(crate) struct MappedPlan {
     pub choices: Vec<Choice>,
     /// Aligned with [`Plan::tables`].
     pub tables: Vec<MappedTable>,
+    /// The namespaces that paths name. If there are none, the declarations in a
+    /// document do not matter.
+    pub namespaces: Vec<Arc<str>>,
+    /// Whether the reader has to say where in the document it is.
+    pub tracks_position: bool,
 }
 
 /// What to do at an element or attribute.
@@ -212,13 +225,23 @@ pub(crate) enum From {
     Outside(usize),
 }
 
-/// Where an element leads depends on an attribute: `p[@name='t']`.
-pub(crate) struct Choice {
-    pub attribute: Box<[u8]>,
-    /// By the value of the attribute.
-    pub values: Children,
-    /// With another value, or without the attribute.
-    pub other: NodeId,
+/// Where an element or attribute leads depends on more than its name.
+pub(crate) enum Choice {
+    /// `m:value`. By the number of the namespace.
+    Namespace {
+        values: Vec<(usize, NodeId)>,
+        /// In another namespace, or in none.
+        other: NodeId,
+    },
+    /// `p[@name='t']`.
+    Attribute {
+        name: Box<[u8]>,
+        namespace: Option<usize>,
+        /// By the value of the attribute.
+        values: Children,
+        /// With another value, or without the attribute.
+        other: NodeId,
+    },
 }
 
 /// How the text of a column becomes its value.
@@ -226,7 +249,10 @@ pub(crate) struct CellRules {
     /// The elements the column shares with its rows, for values from outside the
     /// row, as how deep each of them lies.
     pub scopes: Vec<usize>,
+    /// Whether the value, or each item of the list, is a string.
     pub is_text: bool,
+    /// Every match is an item, so there are no repeats.
+    pub is_list: bool,
     pub whitespace: Whitespace,
     pub on_repeat: OnRepeat,
     pub max_value_bytes: usize,
@@ -257,18 +283,25 @@ pub(crate) struct CounterPlan {
 }
 
 pub(crate) struct MappedTable {
-    /// The columns that are filled from a counter.
+    /// The columns that are filled from a counter, or know where the row is.
     pub numbers: Vec<NumberPlan>,
     /// The arrays of a batch are made in the order numbers, values. This says
     /// which of them comes first, second and so on in the schema.
     pub order: Vec<usize>,
+    /// Whether a column says where the row starts, or what it is called.
+    pub keeps_start: bool,
 }
 
-pub(crate) struct NumberPlan {
-    pub counter: usize,
-    /// The nearest row around this one, or null, instead of the one that this
-    /// row is or lies in.
-    pub is_parent: bool,
+/// A column whose value is not read from the document. The number is that of the
+/// counter.
+#[derive(Clone, Copy)]
+pub(crate) enum NumberPlan {
+    /// The row that this one is, or lies in.
+    Key(usize),
+    /// The nearest row around this one, or null.
+    Parent(usize),
+    Position(usize),
+    Info(Info),
 }
 
 /// Column numbers. Nearly always none or one, which then need no allocation and

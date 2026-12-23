@@ -20,6 +20,7 @@ use std::sync::Arc;
 use arrow::datatypes::{DataType, Field, Schema};
 
 use crate::config::{Config, TableConfig};
+use crate::mapping::{Scalar, Type};
 use crate::plan::{ColumnPlan, NodeId, Options, PathTree, Plan, TablePlan};
 
 /// Turns a validated config into a plan.
@@ -48,7 +49,7 @@ pub(crate) fn lower(config: &Config) -> Plan {
                 field: Arc::clone(output),
                 path: field.path().to_string(),
                 table,
-                data_type: field.data_type,
+                data_type: Type::One(Scalar::Plain(field.data_type)),
                 nullable: field.nullable,
                 scale: field.scale,
                 offset: field.offset,

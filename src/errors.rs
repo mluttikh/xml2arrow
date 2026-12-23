@@ -347,7 +347,7 @@ pub enum ParseKind {
     /// values that never appeared in the document. The already-captured
     /// value travels in `ParseError::value`.
     DuplicateValue,
-    // The two below belong to version 2 of the config format, which cannot be
+    // The ones below belong to version 2 of the config format, which cannot be
     // used yet. They become visible together with it.
     /// A column that reads plain text met an element in it, whose name travels
     /// in `ParseError::value`.
@@ -356,6 +356,14 @@ pub enum ParseKind {
     /// A value from outside the row came after a row that needed it.
     #[doc(hidden)]
     LateValue,
+    /// A text is not a date or time of the column's type.
+    #[doc(hidden)]
+    InvalidTime {
+        /// The type as the config writes it, for example `timestamp(ms)`.
+        type_name: String,
+        /// What is wrong with the text.
+        reason: String,
+    },
 }
 
 /// Which transform was attempted on a type that doesn't support it.
@@ -521,6 +529,10 @@ impl fmt::Display for Error {
                     ParseKind::MarkupInText => write!(
                         f,
                         "Element <{value}> inside column '{field}' at {path}, which reads plain text; set 'text: all' to include its text, or 'text: own' to leave it out"
+                    ),
+                    ParseKind::InvalidTime { type_name, reason } => write!(
+                        f,
+                        "Failed to parse value '{value}' as {type_name} for column '{field}' at {path}: {reason}"
                     ),
                     ParseKind::LateValue => write!(
                         f,
@@ -957,6 +969,16 @@ mod tests {
                 path: Arc::from("/p"),
                 value: String::new(),
                 kind: ParseKind::LateValue,
+                location: Box::default(),
+            },
+            Error::ParseError {
+                field: Arc::from("f"),
+                path: Arc::from("/p"),
+                value: String::new(),
+                kind: ParseKind::InvalidTime {
+                    type_name: "timestamp(ms)".into(),
+                    reason: "it has no time zone".into(),
+                },
                 location: Box::default(),
             },
             Error::MissingRequiredField {

@@ -12,21 +12,27 @@ use std::sync::Arc;
 
 use arrow::array::{
     Array, ArrayBuilder, ArrayData, ArrayRef, ArrowPrimitiveType, AsArray, BooleanBuilder,
-    Float32Builder, Float64Builder, Int8Builder, Int16Builder, Int32Builder, Int64Builder,
-    MutableArrayData, PrimitiveBuilder, StringBuilder, UInt8Builder, UInt16Builder, UInt32Builder,
-    UInt64Builder, make_array,
+    Date32Builder, Float32Builder, Float64Builder, Int8Builder, Int16Builder, Int32Builder,
+    Int64Builder, ListArray, MutableArrayData, PrimitiveBuilder, StringBuilder,
+    TimestampMicrosecondBuilder, TimestampMillisecondBuilder, TimestampNanosecondBuilder,
+    TimestampSecondBuilder, UInt8Builder, UInt16Builder, UInt32Builder, UInt64Builder, make_array,
 };
-use arrow::datatypes::Field;
+use arrow::buffer::OffsetBuffer;
+use arrow::datatypes::{DataType, Field, FieldRef, TimeUnit};
+use arrow::error::ArrowError;
 
 use crate::config::DType;
 use crate::errors::{Error, ParseKind, Result};
+use crate::mapping::{Scalar, Type, Unit};
 use crate::plan::ColumnPlan;
+use crate::times;
 
 /// The length an Arrow `Utf8` array can address with its `i32` offsets. The
 /// builder panics when it is passed.
 pub(crate) const MAX_TEXT_BYTES: usize = i32::MAX as usize;
 
 pub(crate) struct Column {
+    data_type: Type,
     values: Values,
     /// The rows before the ones in `values`, after a document was undone.
     kept: Kept,
@@ -58,6 +64,7 @@ pub(crate) struct Column {
 impl Column {
     pub fn new(plan: &ColumnPlan) -> Self {
         Self {
+            data_type: plan.data_type,
             values: Values::new(plan.data_type),
             kept: Kept::default(),
             value: Vec::with_capacity(128),
@@ -154,6 +161,23 @@ impl Column {
         self.values.append(value, false, plan)
     }
 
+    /// Adds a list. `plan` is the column's, so an error is about an item.
+    pub fn append_list<'v>(
+        &mut self,
+        items: impl Iterator<Item = &'v [u8]>,
+        plan: &ColumnPlan,
+    ) -> Result<()> {
+        for item in items {
+            self.values.append(item, false, plan)?;
+        }
+        if let Values::List(lists) = &mut self.values {
+            let end =
+                i32::try_from(lists.items.len()).map_err(|_| too_many_items(lists.items.len()))?;
+            lists.ends.push(end);
+        }
+        Ok(())
+    }
+
     /// Only for a nullable column.
     pub fn append_null(&mut self, plan: &ColumnPlan) {
         debug_assert!(plan.nullable);
@@ -182,7 +206,7 @@ impl Column {
             return;
         }
         let all = self.values.finish();
-        self.values = Values::new(self.values.data_type());
+        self.values = Values::new(self.data_type);
         if let Some(copy) = self.kept.cut(&all, keep) {
             self.values.append_array(&copy);
         }
@@ -198,21 +222,19 @@ impl Column {
 
     /// The bytes of text in the rows so far; zero if the column holds no text.
     pub fn text_bytes(&self) -> usize {
-        match &self.values {
-            Values::Utf8(builder) => self.kept.text_bytes() + builder.values_slice().len(),
-            _ => 0,
-        }
+        self.kept.text_bytes() + self.values.text_bytes()
     }
 
     pub fn is_text(&self) -> bool {
-        matches!(self.values, Values::Utf8(_))
+        let (Type::One(scalar) | Type::List(scalar)) = self.data_type;
+        scalar == Scalar::Plain(DType::Utf8)
     }
 
     /// Makes room for another batch like the last one. Arrow's `finish` leaves
     /// a builder without capacity, so without this every batch would grow every
     /// column from nothing again.
     pub fn reserve(&mut self, rows: usize, bytes: usize) {
-        self.values = Values::with_capacity(self.values.data_type(), rows, bytes);
+        self.values = Values::with_capacity(self.data_type, rows, bytes);
     }
 }
 
@@ -241,7 +263,7 @@ impl Kept {
         self.0.as_ref().map_or(0, |pieces| pieces.rows)
     }
 
-    fn text_bytes(&self) -> usize {
+    pub fn text_bytes(&self) -> usize {
         self.0.as_ref().map_or(0, |pieces| pieces.text_bytes)
     }
 
@@ -290,9 +312,13 @@ impl Kept {
 }
 
 fn text_bytes(array: &ArrayRef) -> usize {
+    if let Some(lists) = array.as_list_opt::<i32>() {
+        let ends = lists.value_offsets();
+        let (first, last) = (ends[0] as usize, ends[ends.len() - 1] as usize);
+        return text_bytes(&lists.values().slice(first, last - first));
+    }
     array.as_string_opt::<i32>().map_or(0, |text| {
         let offsets = text.value_offsets();
-        // Offsets never decrease and are never negative.
         (offsets[offsets.len() - 1] - offsets[0]) as usize
     })
 }
@@ -311,6 +337,49 @@ enum Values {
     Float32(Float32Builder),
     Float64(Float64Builder),
     Utf8(StringBuilder),
+    // Only version 2 has the ones below.
+    Date(Date32Builder),
+    Second(TimestampSecondBuilder),
+    Millisecond(TimestampMillisecondBuilder),
+    Microsecond(TimestampMicrosecondBuilder),
+    Nanosecond(TimestampNanosecondBuilder),
+    List(Box<Lists>),
+}
+
+/// Lists of values. Arrow's own builder has no way to undo or to size its parts.
+struct Lists {
+    field: FieldRef,
+    items: Values,
+    /// Where each list ends in `items`. Starts with a 0.
+    ends: Vec<i32>,
+}
+
+impl Lists {
+    fn len(&self) -> usize {
+        self.ends.len() - 1
+    }
+
+    fn finish(&mut self) -> ListArray {
+        let ends = std::mem::replace(&mut self.ends, vec![0]);
+        ListArray::new(
+            Arc::clone(&self.field),
+            OffsetBuffer::new(ends.into()),
+            self.items.finish(),
+            None,
+        )
+    }
+
+    fn append_array(&mut self, lists: &ListArray) {
+        let ends = lists.value_offsets();
+        let (first, last) = (ends[0], ends[ends.len() - 1]);
+        let items = lists
+            .values()
+            .slice(first as usize, (last - first) as usize);
+        self.items.append_array(&items);
+        let start = self.ends[self.ends.len() - 1];
+        self.ends
+            .extend(ends[1..].iter().map(|end| start + end - first));
+    }
 }
 
 /// Runs the same expression on whichever builder there is.
@@ -329,20 +398,54 @@ macro_rules! each_builder {
             Values::Float32($builder) => $body,
             Values::Float64($builder) => $body,
             Values::Utf8($builder) => $body,
+            Values::Date($builder) => $body,
+            Values::Second($builder) => $body,
+            Values::Millisecond($builder) => $body,
+            Values::Microsecond($builder) => $body,
+            Values::Nanosecond($builder) => $body,
+            Values::List($builder) => $body,
         }
     };
 }
 
 impl Values {
-    fn new(data_type: DType) -> Self {
+    fn new(data_type: Type) -> Self {
         // Arrow's own default for a builder of unknown size.
         Self::with_capacity(data_type, 1024, 1024)
     }
 
     /// `bytes` is for the text of a `Utf8` column; `rows` only covers its
     /// offsets.
-    fn with_capacity(data_type: DType, rows: usize, bytes: usize) -> Self {
-        match data_type {
+    fn with_capacity(data_type: Type, rows: usize, bytes: usize) -> Self {
+        let scalar = match data_type {
+            Type::One(scalar) => scalar,
+            Type::List(item) => {
+                return Self::List(Box::new(Lists {
+                    field: Arc::new(Field::new_list_field(scalar_type(item), false)),
+                    items: Self::with_capacity(Type::One(item), rows, bytes),
+                    ends: vec![0],
+                }));
+            }
+        };
+        let plain = match scalar {
+            Scalar::Plain(plain) => plain,
+            Scalar::Date => return Self::Date(Date32Builder::with_capacity(rows)),
+            Scalar::Timestamp(unit) | Scalar::Datetime(unit) => {
+                let data_type = scalar_type(scalar);
+                macro_rules! times {
+                    ($unit:ident, $builder:ident) => {
+                        Self::$unit($builder::with_capacity(rows).with_data_type(data_type))
+                    };
+                }
+                return match unit {
+                    Unit::Second => times!(Second, TimestampSecondBuilder),
+                    Unit::Millisecond => times!(Millisecond, TimestampMillisecondBuilder),
+                    Unit::Microsecond => times!(Microsecond, TimestampMicrosecondBuilder),
+                    Unit::Nanosecond => times!(Nanosecond, TimestampNanosecondBuilder),
+                };
+            }
+        };
+        match plain {
             DType::Boolean => Self::Boolean(BooleanBuilder::with_capacity(rows)),
             DType::Int8 => Self::Int8(Int8Builder::with_capacity(rows)),
             DType::UInt8 => Self::UInt8(UInt8Builder::with_capacity(rows)),
@@ -358,20 +461,11 @@ impl Values {
         }
     }
 
-    fn data_type(&self) -> DType {
+    fn text_bytes(&self) -> usize {
         match self {
-            Self::Boolean(_) => DType::Boolean,
-            Self::Int8(_) => DType::Int8,
-            Self::UInt8(_) => DType::UInt8,
-            Self::Int16(_) => DType::Int16,
-            Self::UInt16(_) => DType::UInt16,
-            Self::Int32(_) => DType::Int32,
-            Self::UInt32(_) => DType::UInt32,
-            Self::Int64(_) => DType::Int64,
-            Self::UInt64(_) => DType::UInt64,
-            Self::Float32(_) => DType::Float32,
-            Self::Float64(_) => DType::Float64,
-            Self::Utf8(_) => DType::Utf8,
+            Self::Utf8(builder) => builder.values_slice().len(),
+            Self::List(lists) => lists.items.text_bytes(),
+            _ => 0,
         }
     }
 
@@ -393,6 +487,12 @@ impl Values {
             Self::UInt64(builder) => builder.append_array(array.as_primitive()),
             Self::Float32(builder) => builder.append_array(array.as_primitive()),
             Self::Float64(builder) => builder.append_array(array.as_primitive()),
+            Self::Date(builder) => builder.append_array(array.as_primitive()),
+            Self::Second(builder) => builder.append_array(array.as_primitive()),
+            Self::Millisecond(builder) => builder.append_array(array.as_primitive()),
+            Self::Microsecond(builder) => builder.append_array(array.as_primitive()),
+            Self::Nanosecond(builder) => builder.append_array(array.as_primitive()),
+            Self::List(lists) => lists.append_array(array.as_list()),
             Self::Utf8(builder) => builder
                 .append_array(array.as_string())
                 .expect("the text fitted in one column before"),
@@ -433,6 +533,13 @@ impl Values {
             Self::Float32(builder) => append_float(builder, value, plan, "f32", |x| x as f32),
             Self::Float64(builder) => append_float(builder, value, plan, "f64", |x| x),
             Self::Boolean(builder) => append_bool(builder, value, plan),
+            Self::Date(builder) => append_time(builder, value, plan, times::date),
+            Self::Second(builder) => append_moment(builder, value, plan, Unit::Second),
+            Self::Millisecond(builder) => append_moment(builder, value, plan, Unit::Millisecond),
+            Self::Microsecond(builder) => append_moment(builder, value, plan, Unit::Microsecond),
+            Self::Nanosecond(builder) => append_moment(builder, value, plan, Unit::Nanosecond),
+            // One value is an item. `Column::append_list` ends the list.
+            Self::List(lists) => lists.items.append(value, is_missing, plan),
         }
     }
 }
@@ -508,6 +615,35 @@ where
     Ok(())
 }
 
+fn append_time<T: ArrowPrimitiveType>(
+    builder: &mut PrimitiveBuilder<T>,
+    value: &[u8],
+    plan: &ColumnPlan,
+    read: impl Fn(&[u8]) -> std::result::Result<T::Native, times::Problem>,
+) -> Result<()> {
+    let text = value.trim_ascii();
+    if text.is_empty() {
+        if !plan.nullable {
+            return Err(missing(plan));
+        }
+        builder.append_null();
+        return Ok(());
+    }
+    builder.append_value(read(text).map_err(|problem| invalid_time(plan, value, problem))?);
+    Ok(())
+}
+
+fn append_moment<T: ArrowPrimitiveType<Native = i64>>(
+    builder: &mut PrimitiveBuilder<T>,
+    value: &[u8],
+    plan: &ColumnPlan,
+    unit: Unit,
+) -> Result<()> {
+    let (Type::One(scalar) | Type::List(scalar)) = plan.data_type;
+    let utc = matches!(scalar, Scalar::Timestamp(_));
+    append_time(builder, value, plan, |text| times::moment(text, unit, utc))
+}
+
 #[inline]
 fn append_bool(builder: &mut BooleanBuilder, value: &[u8], plan: &ColumnPlan) -> Result<()> {
     let token = value.trim_ascii();
@@ -533,9 +669,10 @@ fn append_bool(builder: &mut BooleanBuilder, value: &[u8], plan: &ColumnPlan) ->
 
 /// Whether `text` is a value of the type. For checking a config, not for the
 /// hot path.
-pub(crate) fn converts(data_type: DType, text: &str) -> bool {
+pub(crate) fn converts(scalar: Scalar, text: &str) -> bool {
+    let data_type = Type::One(scalar);
     let plan = ColumnPlan {
-        field: Arc::new(Field::new("", data_type.as_arrow_type(), false)),
+        field: Arc::new(Field::new("", arrow_type(data_type), false)),
         path: String::new(),
         table: 0,
         data_type,
@@ -545,6 +682,31 @@ pub(crate) fn converts(data_type: DType, text: &str) -> bool {
     };
     let mut values = Values::with_capacity(data_type, 1, text.len());
     values.append(text.as_bytes(), false, &plan).is_ok()
+}
+
+pub(crate) fn arrow_type(data_type: Type) -> DataType {
+    match data_type {
+        Type::One(scalar) => scalar_type(scalar),
+        Type::List(item) => {
+            DataType::List(Arc::new(Field::new_list_field(scalar_type(item), false)))
+        }
+    }
+}
+
+fn scalar_type(scalar: Scalar) -> DataType {
+    let unit = |unit| match unit {
+        Unit::Second => TimeUnit::Second,
+        Unit::Millisecond => TimeUnit::Millisecond,
+        Unit::Microsecond => TimeUnit::Microsecond,
+        Unit::Nanosecond => TimeUnit::Nanosecond,
+    };
+    match scalar {
+        Scalar::Plain(plain) => plain.as_arrow_type(),
+        Scalar::Date => DataType::Date32,
+        // Not "UTC", which the arrow crate can only print with an extra feature.
+        Scalar::Timestamp(of) => DataType::Timestamp(unit(of), Some("+00:00".into())),
+        Scalar::Datetime(of) => DataType::Timestamp(unit(of), None),
+    }
 }
 
 // --- Errors ---
@@ -587,6 +749,21 @@ fn invalid_number(
 
 #[cold]
 #[inline(never)]
+fn invalid_time(plan: &ColumnPlan, value: &[u8], problem: times::Problem) -> Error {
+    let (Type::One(scalar) | Type::List(scalar)) = plan.data_type;
+    let (type_name, reason) = (scalar.to_string(), problem.to_string());
+    invalid(plan, value, ParseKind::InvalidTime { type_name, reason })
+}
+
+/// Arrow counts the items of all lists in a batch with an `i32`.
+#[cold]
+#[inline(never)]
+fn too_many_items(items: usize) -> Error {
+    ArrowError::OffsetOverflowError(items).into()
+}
+
+#[cold]
+#[inline(never)]
 pub(crate) fn invalid(plan: &ColumnPlan, value: &[u8], kind: ParseKind) -> Error {
     Error::ParseError {
         field: Arc::from(plan.field.name().as_str()),
@@ -601,6 +778,24 @@ pub(crate) fn invalid(plan: &ColumnPlan, value: &[u8], kind: ParseKind) -> Error
 mod tests {
     use super::*;
     use arrow::array::StringArray;
+
+    #[test]
+    fn lists_are_copied_from_any_part_of_an_array() {
+        let item = Scalar::Plain(DType::Utf8);
+        let field = Arc::new(Field::new_list_field(scalar_type(item), false));
+        let text = Arc::new(StringArray::from(vec!["a", "bb", "ccc", "d"]));
+        let ends = OffsetBuffer::new(vec![0, 1, 1, 3, 4].into());
+        let all: ArrayRef = Arc::new(ListArray::new(field, ends, text, None));
+
+        let mut values = Values::new(Type::List(item));
+        values.append_array(&all.slice(2, 1));
+        values.append_array(&all.slice(0, 2));
+        assert_eq!((values.len(), values.text_bytes()), (3, 6));
+        let copy = values.finish();
+        assert_eq!(copy.slice(0, 1).as_ref(), all.slice(2, 1).as_ref());
+        assert_eq!(copy.slice(1, 2).as_ref(), all.slice(0, 2).as_ref());
+        assert_eq!(text_bytes(&all.slice(2, 2)), 6);
+    }
 
     #[test]
     fn kept_rows_do_not_hold_on_to_a_large_undone_document() {

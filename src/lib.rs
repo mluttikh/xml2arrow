@@ -44,6 +44,7 @@ mod lower_v2;
 mod mapping;
 mod plan;
 mod session;
+mod times;
 pub use session::{Session, SessionOptions};
 mod xml_parser;
 // The two free functions are deprecated (see their notes); re-exporting them

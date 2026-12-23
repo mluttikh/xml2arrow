@@ -11,8 +11,8 @@ use super::tests::{outcome_of, show};
 use crate::Parser;
 use crate::config::DType;
 use crate::mapping::{
-    Column, Mapping, Missing, OnRepeat, Place, Read, Scalar, Source, Step, Table, Text, Type,
-    Whitespace,
+    Column, Info, Mapping, Missing, Name, OnRepeat, Place, Read, Scalar, Source, Step, Table, Text,
+    Type, Whitespace,
 };
 
 // --- Documents ---
@@ -20,15 +20,28 @@ use crate::mapping::{
 /// An element with its place in the document. `start` and `end` are moments, in
 /// the order in which a reader meets the tags; an attribute has a moment too.
 struct Element {
+    /// Without its prefix.
     name: &'static str,
+    namespace: Option<&'static str>,
     /// The element around it, as a moment in it: its start.
     parent: Option<usize>,
+    /// Where its start tag begins.
+    byte: usize,
+    line: usize,
     start: usize,
     end: usize,
-    attributes: Vec<(&'static str, String, usize)>,
+    attributes: Vec<Attribute>,
     /// The text of the element and of those inside it, in order.
     text: Vec<Piece>,
     has_elements: bool,
+}
+
+struct Attribute {
+    name: &'static str,
+    prefix: &'static str,
+    namespace: Option<&'static str>,
+    value: &'static str,
+    at: usize,
 }
 
 struct Piece {
@@ -62,9 +75,25 @@ struct Writer<'r> {
     xml: String,
     now: usize,
     elements: Vec<Element>,
+    /// What the prefixes `""`, `m` and `n` stand for, declared last at the end.
+    declared: Vec<(&'static str, &'static str)>,
+    /// Whether the document has namespaces and line breaks in its tags.
+    is_fancy: bool,
 }
 
 impl Writer<'_> {
+    fn space(&mut self) {
+        if self.is_fancy && self.random.one_in(4) {
+            self.xml.push('\n');
+        }
+    }
+
+    fn namespace(&self, prefix: &str) -> Option<&'static str> {
+        let mut declared = self.declared.iter().rev();
+        let found = declared.find(|(known, _)| *known == prefix);
+        found.map(|(_, uri)| *uri).filter(|uri| !uri.is_empty())
+    }
+
     fn tick(&mut self) -> usize {
         self.now += 1;
         self.now
@@ -72,16 +101,60 @@ impl Writer<'_> {
 
     /// Writes an element and returns its place in `elements`.
     fn element(&mut self, name: &'static str, parent: Option<usize>, depth: usize) -> usize {
-        write!(self.xml, "<{name}").unwrap();
         let start = self.tick();
+        let byte = self.xml.len();
+        let line = 1 + self.xml.matches('\n').count();
+        let outer = self.declared.len();
+        // A prefix may only be used where it is declared.
+        let is_known = |declared: &[(&str, &str)], prefix: &str| {
+            prefix.is_empty() || declared.iter().any(|(known, _)| *known == prefix)
+        };
+        let mut declarations = String::new();
+        if self.is_fancy && (depth == 1 || self.random.one_in(5)) {
+            for (prefix, attribute) in [("m", "xmlns:m"), ("n", "xmlns:n"), ("", "xmlns")] {
+                if self.random.one_in(2) {
+                    let uri = match prefix {
+                        "" => self.random.pick(&["u1", "u2", "other", ""]),
+                        _ => self.random.pick(&["u1", "u2", "other"]),
+                    };
+                    self.declared.push((prefix, uri));
+                    write!(declarations, " {attribute}='{uri}'").unwrap();
+                }
+            }
+        }
+        let prefix = self.random.pick(&["", "", "m", "n"]);
+        let prefix = if is_known(&self.declared, prefix) {
+            prefix
+        } else {
+            ""
+        };
+        let tag = match prefix {
+            "" => name.to_string(),
+            _ => format!("{prefix}:{name}"),
+        };
+        write!(self.xml, "<{tag}{declarations}").unwrap();
+        self.space();
         let mut attributes = Vec::new();
-        for name in ["i", "j"] {
-            if self.random.one_in(2) {
+        for (prefix, name) in [("m", "i"), ("", "i"), ("", "j")] {
+            let is_there = self.random.one_in(if prefix.is_empty() { 2 } else { 4 });
+            if is_there && is_known(&self.declared, prefix) {
                 let value = self
                     .random
                     .pick(&["", "1", "1", "1", "2", " 3 ", "x", "a  b"]);
-                write!(self.xml, " {name}='{value}'").unwrap();
-                attributes.push((name, value.to_string(), self.tick()));
+                let colon = if prefix.is_empty() { "" } else { ":" };
+                write!(self.xml, " {prefix}{colon}{name}='{value}'").unwrap();
+                self.space();
+                attributes.push(Attribute {
+                    name,
+                    prefix,
+                    // Without a prefix it is in no namespace, whatever `xmlns` says.
+                    namespace: match prefix {
+                        "" => None,
+                        _ => self.namespace(prefix),
+                    },
+                    value,
+                    at: self.tick(),
+                });
             }
         }
         self.xml.push('>');
@@ -93,6 +166,9 @@ impl Writer<'_> {
             _ => self.random.below(2),
         };
         for _ in 0..children {
+            if self.is_fancy && self.random.one_in(6) {
+                self.xml.push_str("<!--\n<a>-->");
+            }
             if depth < 6 && !self.random.one_in(4) {
                 let name = self.random.pick(&["a", "b", "c"]);
                 let child = self.element(name, Some(start), depth + 1);
@@ -120,11 +196,18 @@ impl Writer<'_> {
                 }
             }
         }
-        write!(self.xml, "</{name}>").unwrap();
+        write!(self.xml, "</{tag}").unwrap();
+        self.space();
+        self.xml.push('>');
         let end = self.tick();
+        let namespace = self.namespace(prefix);
+        self.declared.truncate(outer);
         self.elements.push(Element {
             name,
+            namespace,
             parent,
+            byte,
+            line,
             start,
             end,
             attributes,
@@ -138,12 +221,22 @@ impl Writer<'_> {
 // --- Configs ---
 
 fn config(random: &mut Random) -> String {
-    let mut yaml = "version: 2-preview\ntables:\n".to_string();
+    let has_namespaces = random.one_in(3);
+    let mut yaml = "version: 2-preview\n".to_string();
+    if has_namespaces {
+        yaml.push_str("options: {namespaces: {m: u1, k: u2}}\n");
+    }
+    yaml.push_str("tables:\n");
     // Some configs have no wildcards or conditions, some a few, some many.
     let elements: &[&str] = match random.below(4) {
+        _ if has_namespaces => &["a", "a", "b", "c", "m:a", "k:b", "*", "**", "b[@m:i='1']"],
         0 => &["a", "b", "c"],
         1 | 2 => &["a", "b", "c", "*", "**", "a[@i='1']", "b[@i='1']"],
         _ => &["a", "*", "**", "a[@i='1']", "b[@j='2']", "*[@i='1']"],
+    };
+    let attributes: &[&str] = match has_namespaces {
+        true => &["i", "j", "m:i"],
+        false => &["i", "j"],
     };
     for table in ["t", "u"] {
         let row = |random: &mut Random| {
@@ -170,11 +263,15 @@ fn config(random: &mut Random) -> String {
                     write!(path, "{}/", random.pick(elements)).unwrap();
                 }
                 if steps == 0 || random.one_in(2) {
-                    write!(path, "@{}", random.pick(&["i", "j"])).unwrap();
+                    write!(path, "@{}", random.pick(attributes)).unwrap();
                 }
                 path.trim_end_matches('/').to_string()
             };
-            let mut block = match random.below(9) {
+            let mut block = match random.below(10) {
+                9 => format!(
+                    "info: {}",
+                    random.pick(&["element", "line", "byte", "document"])
+                ),
                 0 => format!("key: {}", random.pick(&["t", "u"])),
                 1 => format!("position: {}", random.pick(&["t", "u"])),
                 2 => format!("position: {}, in: /r", random.pick(&["t", "u"])),
@@ -183,6 +280,22 @@ fn config(random: &mut Random) -> String {
                 _ => format!("path: \"{}\"", path(random)),
             };
             if block.starts_with("path") {
+                if random.one_in(3) {
+                    // Short paths, which find more than one of them.
+                    let path =
+                        random.pick(&["a", "b", "'*'", "'@i'", "a/@i", "[a, a/@i]", "'**/a'"]);
+                    block = format!("path: {path}");
+                    block.push_str(random.pick(&[
+                        ", type: list<string>",
+                        ", type: list<string>, whitespace: keep",
+                        ", type: list<int8>",
+                    ]));
+                    if !path.ends_with("@i") && !path.ends_with("@i'") {
+                        block.push_str(random.pick(&[", text: own", ", text: all"]));
+                    }
+                    writeln!(yaml, "      c{column}: {{{block}}}").unwrap();
+                    continue;
+                }
                 let is_number = random.one_in(3);
                 if is_number {
                     block.push_str(", type: int8");
@@ -250,10 +363,21 @@ fn leads_to(steps: &[Step], chain: &[&Element]) -> bool {
         }
         ([Step::Element { .. }, ..], []) => false,
         ([Step::Element { name, condition }, rest @ ..], [element, inner @ ..]) => {
-            name.as_ref().is_none_or(|name| name.local == element.name)
+            let is_in = |name: &Name, namespace| {
+                let uri = name.namespace.as_deref();
+                uri.is_none() || uri == namespace
+            };
+            name.as_ref()
+                .is_none_or(|name| name.local == element.name && is_in(name, element.namespace))
                 && condition.as_ref().is_none_or(|condition| {
-                    let mut attributes = element.attributes.iter();
-                    attributes.any(|a| a.0 == condition.attribute.local && a.1 == condition.value)
+                    let is_meant = |a: &&Attribute| {
+                        condition.attribute.local == a.name
+                            && is_in(&condition.attribute, a.namespace)
+                    };
+                    let meant: Vec<_> = element.attributes.iter().filter(is_meant).collect();
+                    // The one without a prefix, or else the first.
+                    let exact = meant.iter().find(|a| a.prefix.is_empty()).or(meant.first());
+                    exact.is_some_and(|a| a.value == condition.value)
                 })
                 && leads_to(rest, inner)
         }
@@ -349,9 +473,14 @@ impl Document<'_> {
             let chain = self.chain(element);
             // Several places can be the same element or attribute. It is there
             // for the longest of their times.
-            let longest = |attribute: Option<&str>| {
-                let same = |place: &&Place| {
-                    place.attribute.as_ref().map(|name| name.local.as_str()) == attribute
+            let longest = |attribute: Option<&Attribute>| {
+                let same = |place: &&Place| match (&place.attribute, attribute) {
+                    (Some(name), Some(a)) => {
+                        let uri = name.namespace.as_deref();
+                        name.local == a.name && (uri.is_none() || uri == a.namespace)
+                    }
+                    (None, None) => true,
+                    _ => false,
                 };
                 let places = read.places.iter().filter(same);
                 let held = places.filter_map(|place| {
@@ -361,14 +490,14 @@ impl Document<'_> {
                 held.min_by_key(|(holder, _)| holder.0)
             };
             let moments = (element.start, element.end);
-            for (name, value, at) in &element.attributes {
-                if let Some((holder, row)) = longest(Some(name)) {
+            for attribute in &element.attributes {
+                if let Some((holder, row)) = longest(Some(attribute)) {
                     attributes_in.push((moments, row));
                     all.push(Found {
-                        at: *at,
+                        at: attribute.at,
                         row,
                         holder,
-                        value: value_of(&[(value, true)], read),
+                        value: value_of(&[(attribute.value, true)], read),
                     });
                 }
             }
@@ -385,6 +514,8 @@ impl Document<'_> {
                 // there is none, there is nothing to come second.
                 let at = match &value {
                     Some(_) => pieces[0].at,
+                    // An empty item of a list comes after the attributes too.
+                    None if matches!(read.data_type, Type::List(_)) => element.end,
                     None => element.start,
                 };
                 all.push(Found {
@@ -412,6 +543,23 @@ impl Document<'_> {
     fn column(&self, table: &Table, read: &Read, rows: &[Row]) -> Result<Vec<String>, Refused> {
         let is_text = read.data_type == Type::One(Scalar::Plain(DType::Utf8));
         let all = self.found(table, read, rows)?;
+        if let Type::List(item) = read.data_type {
+            let is_text = item == Scalar::Plain(DType::Utf8);
+            let list = |row: &Row| {
+                let items = all.iter().filter(|found| found.row == Some(*row));
+                let items = items.map(|found| match found.value.as_deref() {
+                    value if is_text => Ok(value.unwrap_or_default().to_string()),
+                    Some(value) => match value.trim().parse::<i8>() {
+                        Ok(number) => Ok(number.to_string()),
+                        Err(_) => Err(Refused),
+                    },
+                    None => Err(Refused),
+                });
+                let items: Result<Vec<String>, Refused> = items.collect();
+                Ok(format!("[{}]", items?.join(", ")))
+            };
+            return rows.iter().map(list).collect();
+        }
 
         // A second one while the first is still there.
         let mut taken: Vec<&Found> = Vec::new();
@@ -505,7 +653,18 @@ impl Document<'_> {
                     };
                     rows.iter().map(number).collect()
                 }
-                _ => panic!("not in these configs"),
+                Source::Info(info) => {
+                    let of = |row: &Row| {
+                        let element = self.elements.iter().find(|e| e.start == row.0);
+                        match info {
+                            Info::Element => element.unwrap().name.to_string(),
+                            Info::Line => element.map_or(1, |e| e.line).to_string(),
+                            Info::Byte => element.map_or(0, |e| e.byte).to_string(),
+                            Info::Document => "0".to_string(),
+                        }
+                    };
+                    rows.iter().map(of).collect()
+                }
             });
         }
         let line = |row: usize| {
@@ -530,7 +689,8 @@ fn value_of(pieces: &[(&str, bool)], read: &Read) -> Option<String> {
         letters.extend(piece.chars().map(|c| (c, *literal)));
     }
     let is_blank = |letter: &(char, bool)| letter.1 && letter.0 == ' ';
-    let is_text = read.data_type == Type::One(Scalar::Plain(DType::Utf8));
+    let (Type::One(scalar) | Type::List(scalar)) = read.data_type;
+    let is_text = scalar == Scalar::Plain(DType::Utf8);
     let whitespace = match is_text || !read.null_values.is_empty() {
         true => read.whitespace,
         false => Whitespace::Trim,
@@ -562,6 +722,7 @@ fn the_engine_agrees_with_the_definitions() {
     let (mut configs, mut read, mut refused, mut rows) = (0, 0, 0, 0);
     // Documents in which the less common rules had something to do.
     let (mut nested, mut parents, mut conditions) = (0, 0, 0);
+    let (mut lists, mut namespaces) = (0, 0);
     while configs < 1_500 {
         let yaml = config(&mut random);
         // Most of the paths out of a row are not allowed, and some configs have
@@ -579,7 +740,10 @@ fn the_engine_agrees_with_the_definitions() {
                 xml: String::new(),
                 now: 0,
                 elements: Vec::new(),
+                declared: Vec::new(),
+                is_fancy: false,
             };
+            writer.is_fancy = writer.random.one_in(2);
             writer.element("r", None, 1);
             let end = writer.now + 1;
             let Writer { xml, elements, .. } = writer;
@@ -610,6 +774,9 @@ fn the_engine_agrees_with_the_definitions() {
                     }));
                     let has_rows = tables.values().all(|table| table.num_rows() > 0);
                     conditions += usize::from(has_rows && yaml.contains("[@"));
+                    namespaces += usize::from(has_rows && yaml.contains("m:a"));
+                    // At least two items.
+                    lists += usize::from(expected.iter().any(|table| table.contains(", ")));
                 }
                 (Err(_), Err(Refused)) => refused += 1,
                 (found, expected) => panic!("{found:?}\n{expected:?}\n{yaml}\n{xml}"),
@@ -617,8 +784,10 @@ fn the_engine_agrees_with_the_definitions() {
         }
     }
     // Otherwise this test looks at nothing.
-    let counts = [read, refused, rows, nested, parents, conditions];
-    let enough = [5_000, 2_000, 5_000, 300, 300, 300];
+    let counts = [
+        read, refused, rows, nested, parents, conditions, lists, namespaces,
+    ];
+    let enough = [5_000, 1_500, 5_000, 200, 200, 200, 200, 50];
     let is_enough = counts
         .iter()
         .zip(enough)
