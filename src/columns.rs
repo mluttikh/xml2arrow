@@ -15,6 +15,7 @@ use arrow::array::{
     Float64Builder, Int8Builder, Int16Builder, Int32Builder, Int64Builder, PrimitiveBuilder,
     StringBuilder, UInt8Builder, UInt16Builder, UInt32Builder, UInt64Builder,
 };
+use arrow::datatypes::Field;
 
 use crate::config::DType;
 use crate::errors::{Error, ParseKind, Result};
@@ -506,6 +507,22 @@ fn append_bool(builder: &mut BooleanBuilder, value: &[u8], plan: &ColumnPlan) ->
         return Err(invalid(plan, value, ParseKind::InvalidBoolean));
     }
     Ok(())
+}
+
+/// Whether `text` is a value of the type. For checking a config, not for the
+/// hot path.
+pub(crate) fn converts(data_type: DType, text: &str) -> bool {
+    let plan = ColumnPlan {
+        field: Arc::new(Field::new("", data_type.as_arrow_type(), false)),
+        path: String::new(),
+        table: 0,
+        data_type,
+        nullable: false,
+        scale: None,
+        offset: None,
+    };
+    let mut values = Values::with_capacity(data_type, 1, text.len());
+    values.append(text.as_bytes(), false, &plan).is_ok()
 }
 
 // --- Errors ---
