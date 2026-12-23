@@ -1599,3 +1599,40 @@ fn test_config_for_a_newer_version_is_rejected_by_name() {
         }
     }
 }
+
+#[test]
+fn test_attribute_values_of_one_row_are_not_joined() {
+    // Regression: only elements were checked for a second value in a row. The
+    // ids 1 and 2 were read as 12, a number that is nowhere in the document.
+    use xml2arrow::errors::{Error, ParseKind};
+
+    let config = Config::from_yaml_str(
+        r#"
+        tables:
+          - name: orders
+            xml_path: /orders
+            levels: []
+            fields:
+              - {name: item, xml_path: /orders/order/item/@id, data_type: Int32}
+        "#,
+    )
+    .unwrap();
+    let parser = Parser::new(&config).unwrap();
+    let repeated_element = r#"<orders><order><item id="1"/><item id="2"/></order></orders>"#;
+    let other_prefix = r#"<orders xmlns:x="u"><order><item id="1" x:id="2"/></order></orders>"#;
+    for xml in [repeated_element, other_prefix] {
+        let streamed = parser
+            .parse_batches(xml.as_bytes(), BatchOptions::default())
+            .collect::<xml2arrow::Result<Vec<_>>>();
+        for error in [
+            parser.parse_slice(xml.as_bytes()).unwrap_err(),
+            parser.parse(xml.as_bytes()).unwrap_err(),
+            streamed.map(|_| ()).unwrap_err(),
+        ] {
+            assert!(
+                matches!(&error, Error::ParseError { kind: ParseKind::DuplicateValue, value, .. } if value == "1"),
+                "{xml}: {error}"
+            );
+        }
+    }
+}

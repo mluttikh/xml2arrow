@@ -101,6 +101,11 @@ pub(crate) fn lower(config: &Config) -> Plan {
         }
         if innermost[target.index()] == owner {
             node.text.push(column);
+            // An attribute of the scope itself goes to the first row in it. If
+            // there is no row, the next scope must not find the value.
+            if origin.is_attribute && opens[origin.parent.index()] == owner {
+                tree.nodes[origin.parent.index()].renews.push(column);
+            }
         }
     }
 
