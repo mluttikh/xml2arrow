@@ -4,28 +4,64 @@
 //! here. What remains is to turn "where does this column get its value" into
 //! "what is there to do at this element", which is what the engine asks.
 
+use std::fmt;
 use std::sync::Arc;
 
 use arrow::datatypes::{DataType, Field, Schema};
 
 use crate::config::DType;
-use crate::mapping::{
-    self, Mapping, Place, Read, Scalar, Source, Step, Text, Type, Whitespace, meet,
-};
+use crate::mapping::{self, Mapping, Read, Scalar, Source, Step, Type, Whitespace};
 use crate::plan::{
-    Actions, CellRules, ColumnPlan, CounterPlan, DefaultValue, MappedPlan, MappedTable, Missing,
-    NodeId, NumberPlan, Options, PathTree, Plan, TablePlan,
+    CellRules, ColumnPlan, CounterPlan, DefaultValue, MappedPlan, MappedTable, Missing, NumberPlan,
+    Options, Plan, TablePlan, Take,
 };
+use paths::{DOCUMENT, Paths, Spot, TakeMark};
 
-/// A part of the format that has no plan yet.
+mod paths;
+
+/// Why a checked file has no plan.
 #[derive(Debug, PartialEq, Eq)]
-pub(crate) struct NotYet(pub &'static str);
+pub(crate) enum Refused {
+    /// A part of the format that is not finished.
+    NotYet(&'static str),
+    /// So many `**` that the paths together can be in too many states.
+    TooLarge,
+    /// A path that can never find anything, because what it leads to lies in
+    /// another row of the same table.
+    OnlyInInnerRows {
+        table: String,
+        column: String,
+        path: String,
+    },
+}
 
-pub(crate) fn lower(mapping: &Mapping) -> Result<Plan, NotYet> {
+impl fmt::Display for Refused {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NotYet(what) => write!(f, "{what} cannot be used yet"),
+            Self::TooLarge => f.write_str(
+                "the paths can be combined in too many ways, because of '**' followed by '*', or \
+                 conditions on many different attributes; use names instead where possible",
+            ),
+            Self::OnlyInInnerRows {
+                table,
+                column,
+                path,
+            } => write!(
+                f,
+                "Path '{path}' in 'path' of column '{column}' in table '{table}' never finds \
+                 anything: it leads into another row of the same table, and values belong to the \
+                 innermost row; use 'parent' to link the two rows"
+            ),
+        }
+    }
+}
+
+pub(crate) fn lower(mapping: &Mapping) -> Result<Plan, Refused> {
     let mut lowering = Lowering {
-        tree: PathTree::new(),
-        actions: Vec::new(),
+        paths: Paths::new(),
         counters: Vec::new(),
+        written: Vec::new(),
     };
     let options = &mapping.options;
     let max_value_bytes = options.max_value_bytes.unwrap_or(usize::MAX);
@@ -35,44 +71,44 @@ pub(crate) fn lower(mapping: &Mapping) -> Result<Plan, NotYet> {
     let mut columns = Vec::new();
     let mut rules = Vec::new();
     for (index, table) in mapping.tables.iter().enumerate() {
-        for (position, rows) in table.rows.iter().enumerate() {
-            // Then two rows of one table can be open at once.
-            let mut others = table.rows.iter().take(position);
-            let nests = |a: &[Step], b: &[Step]| meet(a, b).around || meet(b, a).around;
-            if others.any(|other| nests(&other.steps, &rows.steps)) {
-                return Err(NotYet("rows of one table inside each other"));
-            }
-            let node = lowering.element(&rows.steps)?;
-            push_new(&mut lowering.actions(node).rows, index);
+        lowering.paths.add_table(table.rows.len());
+        for (kind, rows) in table.rows.iter().enumerate() {
+            let spot = lowering.paths.follow(DOCUMENT, &rows.steps)?;
+            lowering.paths.marks(spot).rows.push((index, kind));
         }
 
         let first = columns.len();
         let mut numbers = Vec::new();
-        // For each column of the schema, whether it is a value and which one.
+        // For each column of the schema, whether it is a value.
         let mut made = Vec::with_capacity(table.columns.len());
         let mut fields = Vec::with_capacity(table.columns.len());
         for column in &table.columns {
+            let mut number = |counter, is_parent, data_type| {
+                numbers.push(NumberPlan { counter, is_parent });
+                (false, Field::new(&column.name, data_type, is_parent))
+            };
             let (is_value, field) = match &column.source {
                 Source::Key(of) => {
                     let counter = lowering.counter(mapping, *of, None)?;
-                    numbers.push(NumberPlan { counter });
-                    (false, Field::new(&column.name, DataType::UInt64, false))
+                    number(counter, false, DataType::UInt64)
+                }
+                Source::Parent(of) => {
+                    let counter = lowering.counter(mapping, *of, None)?;
+                    number(counter, true, DataType::UInt64)
                 }
                 Source::Position { table: of, within } => {
                     let counter = lowering.counter(mapping, *of, Some(within))?;
-                    numbers.push(NumberPlan { counter });
-                    (false, Field::new(&column.name, DataType::UInt32, false))
+                    number(counter, false, DataType::UInt32)
                 }
                 Source::Read(read) => {
-                    let scopes = lowering.places(columns.len(), read)?;
+                    let scopes = lowering.places(table, index, columns.len(), read)?;
                     let plan = column_plan(&column.name, index, read)?;
                     let field = plan.field.as_ref().clone();
                     rules.push(cell_rules(read, &plan, scopes, max_value_bytes));
                     columns.push(plan);
                     (true, field)
                 }
-                Source::Parent(_) => return Err(NotYet("parent")),
-                Source::Info(_) => return Err(NotYet("info")),
+                Source::Info(_) => return Err(Refused::NotYet("info")),
             };
             made.push(is_value);
             fields.push(Arc::new(field));
@@ -99,20 +135,29 @@ pub(crate) fn lower(mapping: &Mapping) -> Result<Plan, NotYet> {
         });
     }
     for steps in &options.stop_after {
-        let node = lowering.element(steps)?;
-        lowering.tree.nodes[node.index()].stops = true;
+        let spot = lowering.paths.follow(DOCUMENT, steps)?;
+        lowering.paths.marks(spot).stops = true;
     }
 
     let Lowering {
-        tree,
-        mut actions,
+        paths,
         counters,
+        written,
     } = lowering;
-    actions.resize_with(tree.nodes.len(), Actions::default);
+    let compiled = paths.compile()?;
+    let is_lost = |written: &Written| written.spots.iter().all(|&spot| !compiled.reached[spot]);
+    if let Some(lost) = written.into_iter().find(is_lost) {
+        let column: &ColumnPlan = &columns[lost.column];
+        return Err(Refused::OnlyInInnerRows {
+            table: mapping.tables[column.table].name.clone(),
+            column: column.field.name().clone(),
+            path: lost.path,
+        });
+    }
     Ok(Plan {
         tables,
         columns,
-        nodes: tree.nodes,
+        nodes: compiled.nodes,
         options: Options {
             check_end_names: true,
             check_attributes: true,
@@ -125,9 +170,10 @@ pub(crate) fn lower(mapping: &Mapping) -> Result<Plan, NotYet> {
             has_stop_paths: !options.stop_after.is_empty(),
         },
         mapped: Some(Box::new(MappedPlan {
-            actions,
+            actions: compiled.actions,
             rules,
             counters: counters.into_iter().map(|(_, plan)| plan).collect(),
+            choices: compiled.choices,
             tables: mapped_tables,
         })),
     })
@@ -138,45 +184,20 @@ pub(crate) fn lower(mapping: &Mapping) -> Result<Plan, NotYet> {
 type Counted = (usize, Option<Vec<Step>>);
 
 struct Lowering {
-    tree: PathTree,
-    /// Aligned with the nodes of the tree, as far as they were needed.
-    actions: Vec<Actions>,
+    paths: Paths,
     counters: Vec<(Counted, CounterPlan)>,
+    written: Vec<Written>,
+}
+
+/// A path as it is in the file, to check that it can find anything.
+struct Written {
+    column: usize,
+    path: String,
+    /// Everywhere it leads. Some kinds of row may not have such a place.
+    spots: Vec<Spot>,
 }
 
 impl Lowering {
-    fn actions(&mut self, node: NodeId) -> &mut Actions {
-        if self.actions.len() <= node.index() {
-            self.actions.resize_with(node.index() + 1, Actions::default);
-        }
-        &mut self.actions[node.index()]
-    }
-
-    fn element(&mut self, steps: &[Step]) -> Result<NodeId, NotYet> {
-        self.node(steps, None)
-    }
-
-    fn node(
-        &mut self,
-        steps: &[Step],
-        attribute: Option<&mapping::Name>,
-    ) -> Result<NodeId, NotYet> {
-        let mut names = Vec::with_capacity(steps.len() + 1);
-        for step in steps {
-            let Step::Element { name, condition } = step else {
-                return Err(NotYet("**"));
-            };
-            if condition.is_some() {
-                return Err(NotYet("conditions"));
-            }
-            names.push(local(name.as_ref().ok_or(NotYet("*"))?)?.to_string());
-        }
-        if let Some(attribute) = attribute {
-            names.push(format!("@{}", local(attribute)?));
-        }
-        Ok(self.tree.intern(names.iter().map(String::as_bytes)))
-    }
-
     /// The counter for the rows of a table. Columns that count the same share
     /// one.
     fn counter(
@@ -184,7 +205,7 @@ impl Lowering {
         mapping: &Mapping,
         table: usize,
         within: Option<&Vec<Step>>,
-    ) -> Result<usize, NotYet> {
+    ) -> Result<usize, Refused> {
         let counted = (table, within.cloned());
         if let Some(known) = self
             .counters
@@ -195,12 +216,12 @@ impl Lowering {
         }
         let counter = self.counters.len();
         for rows in &mapping.tables[table].rows {
-            let node = self.element(&rows.steps)?;
-            push_new(&mut self.actions(node).counts, counter);
+            let spot = self.paths.follow(DOCUMENT, &rows.steps)?;
+            push_new(&mut self.paths.marks(spot).counts, counter);
         }
         if let Some(within) = within {
-            let node = self.element(within)?;
-            self.actions(node).restarts.push(counter);
+            let spot = self.paths.follow(DOCUMENT, within)?;
+            self.paths.marks(spot).restarts.push(counter);
         }
         let is_key = within.is_none();
         self.counters.push((counted, CounterPlan { table, is_key }));
@@ -208,74 +229,80 @@ impl Lowering {
     }
 
     /// Enters the places a column reads, and returns `CellRules::scopes`.
-    fn places(&mut self, column: usize, read: &Read) -> Result<Vec<usize>, NotYet> {
-        let mut scopes: Vec<NodeId> = Vec::new();
+    fn places(
+        &mut self,
+        table: &mapping::Table,
+        index: usize,
+        column: usize,
+        read: &Read,
+    ) -> Result<Vec<usize>, Refused> {
+        let mut spots = Vec::with_capacity(read.places.len());
+        let mut scopes: Vec<Spot> = Vec::new();
         let mut depths = Vec::new();
-        for (position, place) in read.places.iter().enumerate() {
-            // Inside an element whose text the column takes, for either of the two.
-            let is_inside = |outer: &Place, inner: &Place| {
-                outer.attribute.is_none() && meet(&outer.steps, &inner.steps).around
-            };
-            let mut others = read.places[..position].iter();
-            if others.any(|other| is_inside(other, place) || is_inside(place, other)) {
-                return Err(NotYet("elements inside each other in one column"));
-            }
-
-            let scope = match place.shared {
-                None => None,
+        for place in &read.places {
+            let (element, take) = match place.shared {
+                None => {
+                    // Checked: these steps start with those of the row.
+                    let kind = place.row.unwrap_or_default();
+                    let steps = &place.steps[table.rows[kind].steps.len()..];
+                    let row = self.paths.row(index, kind);
+                    let element = self.paths.follow(row, steps)?;
+                    (element, Take::in_row(column, index))
+                }
                 Some(shared) => {
-                    let node = self.element(&place.steps[..shared])?;
-                    let known = scopes.iter().position(|scope| *scope == node);
-                    Some(known.unwrap_or_else(|| {
-                        scopes.push(node);
+                    let spot = self.paths.follow(DOCUMENT, &place.steps[..shared])?;
+                    let known = scopes.iter().position(|scope| *scope == spot);
+                    let scope = known.unwrap_or_else(|| {
+                        scopes.push(spot);
                         depths.push(shared);
-                        self.actions(node).forgets.push((column, scopes.len() - 1));
+                        let forgets = &mut self.paths.marks(spot).forgets;
+                        forgets.push((column, scopes.len() - 1));
                         scopes.len() - 1
-                    }))
+                    });
+                    let element = self.paths.follow(DOCUMENT, &place.steps)?;
+                    (element, Take::outside(column, scope))
                 }
             };
-            let node = self.node(&place.steps, place.attribute.as_ref())?;
-            let actions = self.actions(node);
-            actions.takes.push((column, scope));
-            if place.attribute.is_none() {
-                match read.text {
-                    Text::All => actions.whole.push(column),
-                    Text::Own => actions.text.push(column),
-                    Text::Plain => {
-                        actions.text.push(column);
-                        actions.plain.get_or_insert(column);
-                    }
-                }
+            let (spot, text) = match &place.attribute {
+                Some(name) => (self.paths.attribute(element, name)?, None),
+                None => (element, Some(read.text)),
+            };
+            spots.push(spot);
+            let takes = &mut self.paths.marks(spot).takes;
+            // Two kinds of row read the same place, seen from the row.
+            if takes.iter().all(|mark| mark.take.column != column) {
+                takes.push(TakeMark { take, text });
             }
+        }
+        for (path, places) in &read.paths {
+            self.written.push(Written {
+                column,
+                path: path.clone(),
+                spots: places.iter().map(|&place| spots[place]).collect(),
+            });
         }
         Ok(depths)
     }
 }
 
-/// The name as the reader is asked for it: without prefix, or with
-/// `names: literal` all of it.
-fn local(name: &mapping::Name) -> Result<&str, NotYet> {
-    match name.namespace {
-        None => Ok(&name.local),
-        Some(_) => Err(NotYet("namespaces")),
-    }
-}
-
-fn push_new(list: &mut Vec<usize>, item: usize) {
+fn push_new<T: PartialEq>(list: &mut Vec<T>, item: T) {
     if !list.contains(&item) {
         list.push(item);
     }
 }
 
-fn column_plan(name: &str, table: usize, read: &Read) -> Result<ColumnPlan, NotYet> {
+fn column_plan(name: &str, table: usize, read: &Read) -> Result<ColumnPlan, Refused> {
     let Type::One(Scalar::Plain(data_type)) = read.data_type else {
-        return Err(NotYet(match read.data_type {
+        return Err(Refused::NotYet(match read.data_type {
             Type::List(_) => "lists",
             Type::One(_) => "dates and times",
         }));
     };
     let nullable = read.missing == mapping::Missing::Null;
-    let places: Vec<String> = read.places.iter().map(Place::to_string).collect();
+    let mut places: Vec<String> = Vec::new();
+    for place in &read.places {
+        push_new(&mut places, place.to_string());
+    }
     Ok(ColumnPlan {
         field: Arc::new(Field::new(name, data_type.as_arrow_type(), nullable)),
         path: places.join(", "),
@@ -986,33 +1013,332 @@ tables:
         assert_eq!(show(&session.finish().unwrap()["t"]), "1|none");
     }
 
-    // --- What comes later ---
+    // --- Wildcards and conditions ---
 
     #[rstest]
-    #[case("/r/*", "v: v", "*")]
-    #[case("/r/**/a", "v: v", "**")]
-    #[case("/r/a", "v: \"v[@x='1']\"", "conditions")]
+    #[case("/r/*", "v: '@i'", "<r><a i='1'/><b i='2'><c i='3'/></b></r>", "1;2")]
+    #[case(
+        "/r/*/c",
+        "v: .",
+        "<r><c>0</c><a><c>1</c></a><b><c>2</c></b></r>",
+        "1;2"
+    )]
+    // `**` is any number of elements, also none.
+    #[case(
+        "/r/**/c",
+        "v: .",
+        "<r><c>0</c><a><c>1</c><b><c>2</c></b></a></r>",
+        "0;1;2"
+    )]
+    #[case("/**/r", "v: '@i'", "<r i='1'><r i='2'/></r>", "2;1")]
+    #[case(
+        "/r/a",
+        "v: '**/@i'",
+        "<r><a><b><c i='1'/></b></a><a i='2'/></r>",
+        "1;2"
+    )]
+    #[case(
+        "/r/a",
+        "v: b/**/c",
+        "<r><a><c>0</c><b><x><c>1</c></x></b></a></r>",
+        "1"
+    )]
+    // One element by several ways at once.
+    #[case("/r/**/b/**/c", "v: .", "<r><b><b><b><c>1</c></b></b></b></r>", "1")]
+    #[case("/r/a", "v: '*', w: b", "<r><a><b>1</b></a></r>", "1|1")]
+    #[case("/r/a", "v: {path: [b, '*', '**/b']}", "<r><a><b>1</b></a></r>", "1")]
+    #[case(
+        "/r/a",
+        "v: b/x, w: '*/y'",
+        "<r><a><b><x>1</x><y>2</y></b></a></r>",
+        "1|2"
+    )]
+    // An element that is on the way for one path only.
+    #[case(
+        "/r/a",
+        "v: b/x, w: '**/y'",
+        "<r><a><c><b><x>0</x><y>2</y></b></c><b><x>1</x></b></a></r>",
+        "1|2"
+    )]
+    // Conditions.
+    #[case(
+        "/r/a",
+        "v: \"p[@n='t']\", w: \"p[@n='h']/@u\"",
+        "<r><a><p n='h' u='%'>1</p><p>2</p><p n='t' u='C'>3</p><p n='x'>4</p></a></r>",
+        "3|%"
+    )]
+    #[case(
+        "\"/r/a[@k='1']\"",
+        "v: '@i'",
+        "<r><a k='1' i='1'/><a k='2' i='2'/><a i='3'/><a k=' 1' i='4'/></r>",
+        "1"
+    )]
+    // The value as XML means it, not as it is written.
+    #[case(
+        "/r/a",
+        "v: \"p[@n='a&b/c']\"",
+        "<r><a><p n='a&amp;b&#47;c'>1</p></a></r>",
+        "1"
+    )]
+    // Conditions on different attributes of the same elements.
+    #[case(
+        "/r/a",
+        "v: \"p[@n='1']\", w: \"p[@m='1']\", x: \"*[@m='2']\", y: p/@m",
+        "<r><a><p m='1' n='1'>one</p><q m='2'>two</q></a></r>",
+        "one|one|two|1"
+    )]
+    #[case(
+        "/r/a",
+        "v: {path: \"p[@n='1']\", on_repeat: last}, w: {path: p, on_repeat: last}",
+        "<r><a><p n='1'>1</p><p n='2'>2</p></a></r>",
+        "1|2"
+    )]
+    // Outside the row.
+    #[case(
+        "\"/r/g[@k='1']/a\"",
+        "v: ../@u, w: \"/r/h[@n='x']/@v\"",
+        "<r><h n='y' v='0'/><h n='x' v='9'/><g k='1' u='1'><a/></g><g u='2'><a/></g></r>",
+        "1|9"
+    )]
+    #[case("/r/**/a", "v: /r/@u", "<r u='1'><a><a/></a></r>", "1;1")]
+    #[case(
+        "/r/*/a",
+        "v: ../@u",
+        "<r><x u='1'><a/></x><y u='2'><a/></y></r>",
+        "1;2"
+    )]
+    fn wildcards_and_conditions_find_elements(
+        #[case] rows: &str,
+        #[case] columns: &str,
+        #[case] xml: &str,
+        #[case] expected: &str,
+    ) {
+        assert_eq!(outcome(&table(rows, columns), xml), expected);
+    }
+
+    #[rstest]
+    #[case("'*'", "<a><b>1</b><c>2</c></a>")]
+    #[case("'**/b'", "<a><b>1</b><c><b>2</b></c></a>")]
+    #[case("[b, \"*[@i='1']\"]", "<a><b>1</b><c i='1'>2</c></a>")]
+    fn several_elements_for_one_path_are_a_repeat(#[case] path: &str, #[case] xml: &str) {
+        let yaml = table("/a", &format!("v: {{path: {path}}}"));
+        assert!(outcome(&yaml, xml).contains("more than once"), "{xml}");
+    }
+
+    // --- Rows inside each other ---
+
+    #[rstest]
+    // The inner row ends first. What is in it is not in the outer one.
+    #[case(
+        "/r/**/f",
+        "k: {key: t}, p: {parent: t}, n: n, i: {path: '@i', nullable: true}",
+        "<r><f i='1'><n>a</n><f><n>b</n><f i='3'><n>c</n></f></f><f><n>d</n></f></f><f><n>e</n></f></r>",
+        "2|1|c|3;1|0|b|~;3|0|d|~;0|~|a|1;4|~|e|~"
+    )]
+    // The outer row goes on after the inner one, also in the middle of a text.
+    #[case(
+        "/r/**/f",
+        "t: {path: ., text: own}, n: {path: n, nullable: true}",
+        "<r><f>a<f>b<n>1</n></f>c<n>2</n></f></r>",
+        "b|1;ac|2"
+    )]
+    // `text: all` of an outer row's element takes in what is inside it.
+    #[case(
+        "/r/**/f",
+        "t: {path: ., text: all}",
+        "<r><f>a<f>b</f>c</f></r>",
+        "b;abc"
+    )]
+    // A path that goes past the next row finds nothing there.
+    #[case(
+        "/r/**/f",
+        "v: {path: x/n, nullable: true}",
+        "<r><f><x><f><n>0</n></f><n>1</n></x></f></r>",
+        "~;1"
+    )]
+    // Two kinds of row, one inside the other.
+    #[case(
+        "[/r/a, /r/a/b]",
+        "v: v, p: {parent: t}",
+        "<r><a><v>1</v><b><v>2</v></b></a></r>",
+        "2|0;1|~"
+    )]
+    // A path from the top is for one of the kinds only.
+    #[case(
+        "[/r/a, /r/a/b]",
+        "v: {path: /r/a/b/v, nullable: true}",
+        "<r><a><v>1</v><b><v>2</v></b></a></r>",
+        "2;~"
+    )]
+    fn rows_can_lie_inside_each_other(
+        #[case] rows: &str,
+        #[case] columns: &str,
+        #[case] xml: &str,
+        #[case] expected: &str,
+    ) {
+        assert_eq!(outcome(&table(rows, columns), xml), expected);
+    }
+
+    #[test]
+    fn a_parent_is_the_nearest_row_around() {
+        let yaml = r"
+version: 2-preview
+tables:
+  f: {rows: /r/**/f, columns: {k: {key: f}, up: {parent: f}}}
+  t:
+    rows: [/r/**/i, /r/f]
+    columns:
+      f: {parent: f}
+      own: {key: t}
+      n: {position: t, in: /r}
+";
+        let xml = "<r><i/><f><i/><f><i/><x><i/></x></f><i/></f></r>";
+        let tables = parse(yaml, xml).unwrap();
+        assert_eq!(show(&tables["f"]), "1|0;0|~");
+        // The last is the outer `f`, which does not lie in itself.
+        assert_eq!(show(&tables["t"]), "~|0|0;0|2|2;1|3|3;1|4|4;0|5|5;~|1|1");
+        let schema = tables["t"].schema();
+        assert!(schema.field(0).is_nullable() && !schema.field(1).is_nullable());
+    }
+
+    #[rstest]
+    #[case("[v, v/w]", "<r><a><v>1<w/></v></a></r>")]
+    #[case("['**/v']", "<r><a><v><v>1</v></v></a></r>")]
+    #[case("[v, v/w/@i]", "<r><a><v><w i='1'/></v></a></r>")]
+    fn matches_inside_each_other_are_refused(#[case] path: &str, #[case] xml: &str) {
+        for repeat in ["error", "first", "last"] {
+            let column = format!("v: {{path: {path}, text: own, on_repeat: {repeat}}}");
+            let outcome = outcome(&table("/r/a", &column), xml);
+            assert!(outcome.contains("more than once"), "{outcome}");
+        }
+        // Next to each other they are not special.
+        let column = format!("v: {{path: {path}, text: own}}");
+        let next = outcome(&table("/r/a", &column), "<r><a><x/><v>1</v></a></r>");
+        assert_eq!(next, "1");
+    }
+
+    #[test]
+    fn a_stop_drops_the_open_rows_but_not_the_document() {
+        let yaml = r"
+version: 2-preview
+options: {stop_after: [/r/a/s]}
+tables:
+  t:
+    rows: [/, /r/**/a]
+    columns: {k: {key: t}, p: {parent: t}, v: {path: r/@i, nullable: true}}
+";
+        let xml = "<r i='0'><a i='1'/><a i='2'><s/><a i='3'/></a></r>";
+        assert_eq!(outcome(yaml, xml), "1|0|~;0|~|0");
+    }
+
+    #[test]
+    fn a_failed_document_leaves_no_open_rows() {
+        let yaml = table("/r/**/f", "k: {key: t}, p: {parent: t}, v: '@i'");
+        let mut session = parser(&yaml).session(SessionOptions::default()).unwrap();
+        session
+            .parse_slice(b"<r><f i='1'><f i='2'><f>")
+            .unwrap_err();
+        session
+            .parse_slice(b"<r><f i='3'><f i='4'/></f></r>")
+            .unwrap();
+        assert_eq!(show(&session.finish().unwrap()["t"]), "1|0|4;0|~|3");
+    }
+
+    // --- What has no plan ---
+
+    #[rstest]
+    #[case("a/v", Some("a/v"))]
+    #[case("[v, a/v]", Some("a/v"))]
+    // `b/a` can be a row too, but the `x` in between is enough for this one.
+    #[case("x/v", None)]
+    fn a_path_that_never_finds_anything_is_refused(#[case] path: &str, #[case] lost: Option<&str>) {
+        let yaml = table("/r/**/a", &format!("v: {{path: {path}, nullable: true}}"));
+        let refused = lower(&Mapping::from_yaml(&yaml).unwrap()).err();
+        let expected = lost.map(|path| Refused::OnlyInInnerRows {
+            table: "t".to_string(),
+            column: "v".to_string(),
+            path: path.to_string(),
+        });
+        assert_eq!(refused, expected);
+        if let Some(refused) = refused {
+            let start = "Path 'a/v' in 'path' of column 'v' in table 't' never finds anything: ";
+            assert!(refused.to_string().starts_with(start), "{refused}");
+        }
+    }
+
+    #[test]
+    fn blank_cdata_is_no_number() {
+        let columns = |repeat| format!("v: {{path: v, type: int8, on_repeat: {repeat}}}");
+        let xml = "<r><a><v><![CDATA[ ]]></v><v>1</v><v> <![CDATA[]]></v></a></r>";
+        for repeat in ["first", "last"] {
+            assert_eq!(outcome(&table("/r/a", &columns(repeat)), xml), "1");
+        }
+        let xml = "<r><a><v><![CDATA[ ]]></v><v>1</v></a></r>";
+        assert_eq!(outcome(&table("/r/a", &columns("error")), xml), "1");
+        // Outside the row it is not there in time either.
+        let yaml = table("/r/a", "v: {path: ../v, type: int8, default: 9}");
+        let late = outcome(&yaml, "<r><v><![CDATA[]]></v><a/><v>1</v></r>");
+        assert!(late.contains("comes after a row"), "{late}");
+        assert_eq!(outcome(&yaml, "<r><v/><a/><v><![CDATA[ ]]></v></r>"), "9");
+        // But it does count for `null_values`.
+        let nulls = "v: {path: v, type: int8, whitespace: keep, null_values: [' 1'], default: 9}";
+        let yaml = table("/r/a", nulls);
+        let xml = |v: &str| format!("<r><a><v>{v}</v></a></r>");
+        assert_eq!(outcome(&yaml, &xml("<![CDATA[ ]]>1")), "9");
+        assert_eq!(outcome(&yaml, &xml("1")), "1");
+        // The space before the 1 is not at the start of the value.
+        let nulls = "v: {path: v, type: int8, null_values: ['  1'], default: 9}";
+        assert_eq!(
+            outcome(&table("/r/a", nulls), &xml(" <![CDATA[ ]]> 1 ")),
+            "9"
+        );
+    }
+
+    #[test]
+    fn a_condition_looks_at_attributes_and_not_at_namespaces() {
+        let yaml = table("/r/a", "v: \"p[@id='1']\"");
+        let xml = "<r><a><p xmlns:id='1'>0</p><p xmlns:x='u' x:id='1'>1</p></a></r>";
+        assert_eq!(outcome(&yaml, xml), "1");
+        // With `names: literal` the prefix is part of the name.
+        let yaml = format!("{yaml}\noptions: {{names: literal}}");
+        let xml = "<r><a><p xmlns:x='u' x:id='1'>0</p><p id='1'>1</p></a></r>";
+        assert_eq!(outcome(&yaml, xml), "1");
+    }
+
+    #[test]
+    fn plans_have_a_largest_size() {
+        // After each further `*`, twice as many sets of places are possible.
+        let lower_with = |stars: usize| {
+            let rows = format!("/r/**/a{}", "/*".repeat(stars));
+            lower(&Mapping::from_yaml(&table(&rows, "v: '@i'")).unwrap())
+        };
+        assert!(lower_with(6).is_ok());
+        assert_eq!(lower_with(40).err(), Some(Refused::TooLarge));
+
+        // Many conditions on one attribute are a single choice.
+        let columns: Vec<String> = (0..2_000)
+            .map(|n| format!("c{n}: \"p[@n='{n}']\""))
+            .collect();
+        let yaml = table("/r/a", &columns.join(", "));
+        assert!(lower(&Mapping::from_yaml(&yaml).unwrap()).is_ok());
+        // On different ones, any combination can occur.
+        let columns: Vec<String> = (0..40).map(|n| format!("c{n}: \"p[@n{n}='1']\"")).collect();
+        let yaml = table("/r/a", &columns.join(", "));
+        let mapping = Mapping::from_yaml(&yaml).unwrap();
+        assert_eq!(lower(&mapping).err(), Some(Refused::TooLarge));
+    }
+
+    #[rstest]
     #[case("/r/a", "v: '@xml:lang'", "namespaces")]
     #[case("/r/a", "v: {path: v, type: date}", "dates and times")]
     #[case("/r/a", "v: {path: v, type: list<int8>}", "lists")]
     #[case("/r/a", "v: {info: line}", "info")]
-    #[case("[/r/a, /r/a/b]", "v: v", "rows of one table inside each other")]
-    #[case(
-        "/r/a",
-        "v: {path: [v, v/w]}",
-        "elements inside each other in one column"
-    )]
-    #[case(
-        "/r/a",
-        "v: {path: [v/w/@i, v], text: own}",
-        "elements inside each other in one column"
-    )]
     fn some_of_the_format_has_no_plan_yet(
         #[case] rows: &str,
         #[case] columns: &str,
         #[case] what: &'static str,
     ) {
         let mapping = Mapping::from_yaml(&table(rows, columns)).unwrap();
-        assert_eq!(lower(&mapping).err(), Some(NotYet(what)));
+        assert_eq!(lower(&mapping).err(), Some(Refused::NotYet(what)));
     }
 }

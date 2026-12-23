@@ -578,7 +578,7 @@ impl Checker {
             self.report(at, Kind::NoEffect { key, on });
         }
 
-        let places = places?;
+        let (places, paths) = places?;
         let is_attribute = places.iter().all(|place| place.attribute.is_some());
         if own.text.is_some() && is_attribute {
             let on = "on an attribute".to_string();
@@ -622,16 +622,18 @@ impl Checker {
             scale,
             offset,
             places,
+            paths,
         })))
     }
 
     /// Everywhere the paths can lead, from every kind of row.
-    fn places(&mut self, at: &At, paths: &[String], rows: &[Rows]) -> Option<Vec<Place>> {
+    fn places(&mut self, at: &At, paths: &[String], rows: &[Rows]) -> Option<Places> {
         let mut places: Vec<Place> = Vec::new();
+        let mut leads_to = Vec::new();
         let mut is_complete = true;
         for text in paths {
             let found = self.path(at, "path", text).map(|path| {
-                rows.iter()
+                (0..rows.len())
                     .map(|row| place(&path, row, rows))
                     .collect::<Result<Vec<_>, _>>()
             });
@@ -642,11 +644,15 @@ impl Checker {
                     is_complete = false;
                 }
                 Some(Ok(found)) => {
+                    let mut indexes = Vec::new();
                     for place in found {
-                        let known = places.iter_mut().find(|known| {
-                            known.steps == place.steps && known.attribute == place.attribute
+                        let known = places.iter().position(|known| {
+                            known.steps == place.steps
+                                && known.attribute == place.attribute
+                                && known.row == place.row
                         });
-                        match known {
+                        indexes.push(known.unwrap_or(places.len()));
+                        match known.map(|index| &mut places[index]) {
                             // Two kinds of row can share more or less of the
                             // way to one place. A column remembers one value, so
                             // it is held for the longer time: that can report a
@@ -655,15 +661,20 @@ impl Checker {
                             None => places.push(place),
                         }
                     }
+                    leads_to.push((text.clone(), indexes));
                 }
             }
         }
-        is_complete.then_some(places)
+        is_complete.then_some((places, leads_to))
     }
 }
 
-/// Where `path` leads from a row at `row`, one of the `rows` of the table.
-fn place(path: &Path, row: &Rows, rows: &[Rows]) -> Result<Place, PathProblem> {
+/// `Read::places` and `Read::paths`.
+type Places = (Vec<Place>, Vec<(String, Vec<usize>)>);
+
+/// Where `path` leads from a row of the kind `rows[index]`.
+fn place(path: &Path, index: usize, rows: &[Rows]) -> Result<Place, PathProblem> {
+    let row = &rows[index];
     let start: &[Step] = match path.start {
         Start::Document => &[],
         Start::Row(0) => &row.steps,
@@ -692,6 +703,7 @@ fn place(path: &Path, row: &Rows, rows: &[Rows]) -> Result<Place, PathProblem> {
             steps,
             attribute,
             shared: None,
+            row: Some(index),
         });
     }
 
@@ -722,6 +734,7 @@ fn place(path: &Path, row: &Rows, rows: &[Rows]) -> Result<Place, PathProblem> {
         steps,
         attribute,
         shared: Some(common),
+        row: None,
     })
 }
 

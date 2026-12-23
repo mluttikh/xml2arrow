@@ -108,11 +108,38 @@ pub(crate) struct Node {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct NodeId(u32);
 
+impl Default for NodeId {
+    fn default() -> Self {
+        Self::UNKNOWN
+    }
+}
+
 impl NodeId {
     pub const ROOT: Self = Self(0);
     /// An element no path goes through, or anything inside one. It is past the
     /// end of any node list, so looking it up finds nothing.
     pub const UNKNOWN: Self = Self(u32::MAX);
+    /// From here on it is not a node but a [`Choice`]. Being past the end too, it
+    /// is never taken for a node.
+    const FIRST_CHOICE: u32 = 1 << 31;
+
+    pub fn new(index: usize) -> Self {
+        let id = u32::try_from(index).ok();
+        let id = id.filter(|id| *id < Self::FIRST_CHOICE);
+        Self(id.expect("far fewer nodes"))
+    }
+
+    pub fn choice(index: usize) -> Self {
+        Self(Self::new(index).0 + Self::FIRST_CHOICE)
+    }
+
+    #[inline]
+    pub fn as_choice(self) -> Option<usize> {
+        if self.0 < Self::FIRST_CHOICE || self == Self::UNKNOWN {
+            return None;
+        }
+        Some((self.0 - Self::FIRST_CHOICE) as usize)
+    }
 
     #[inline]
     pub fn index(self) -> usize {
@@ -138,14 +165,15 @@ pub(crate) struct MappedPlan {
     /// Aligned with [`Plan::columns`].
     pub rules: Vec<CellRules>,
     pub counters: Vec<CounterPlan>,
+    pub choices: Vec<Choice>,
     /// Aligned with [`Plan::tables`].
     pub tables: Vec<MappedTable>,
 }
 
 /// What to do at an element or attribute.
 ///
-/// At a start tag the engine takes the fields in the order they have here. At an
-/// end tag it takes `forgets` and `rows`.
+/// At a start tag the engine takes the fields in the order they have here. An end
+/// tag undoes what has to be undone and completes the `rows`.
 #[derive(Default)]
 pub(crate) struct Actions {
     /// A column that reads its text and accepts no elements in there.
@@ -158,13 +186,39 @@ pub(crate) struct Actions {
     /// Counters of the tables in `rows`.
     pub counts: Vec<usize>,
     /// Columns for which the element or attribute is a place to read.
-    pub takes: Vec<(usize, Option<usize>)>,
+    pub takes: Vec<Take>,
     /// Those of them that take the element's own text only.
-    pub text: Vec<usize>,
+    pub text: Vec<Take>,
     /// Those of them that also take the text of the elements inside it.
-    pub whole: Vec<usize>,
+    pub whole: Vec<Take>,
     /// Tables of which this element is a row.
     pub rows: Vec<usize>,
+    /// Where an element leads that is not among the node's children.
+    pub other: NodeId,
+}
+
+/// That a column reads a value here.
+#[derive(Clone, Copy)]
+pub(crate) struct Take {
+    pub column: usize,
+    pub from: From,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum From {
+    /// The innermost open row of this table, the column's own.
+    Row(usize),
+    /// Outside the row, for as long as the element of this scope is open.
+    Outside(usize),
+}
+
+/// Where an element leads depends on an attribute: `p[@name='t']`.
+pub(crate) struct Choice {
+    pub attribute: Box<[u8]>,
+    /// By the value of the attribute.
+    pub values: Children,
+    /// With another value, or without the attribute.
+    pub other: NodeId,
 }
 
 /// How the text of a column becomes its value.
@@ -212,6 +266,9 @@ pub(crate) struct MappedTable {
 
 pub(crate) struct NumberPlan {
     pub counter: usize,
+    /// The nearest row around this one, or null, instead of the one that this
+    /// row is or lies in.
+    pub is_parent: bool,
 }
 
 /// Column numbers. Nearly always none or one, which then need no allocation and
@@ -282,7 +339,7 @@ impl Children {
     }
 
     /// Adds a name that is not there yet.
-    fn insert(&mut self, name: &[u8], id: NodeId) {
+    pub fn insert(&mut self, name: &[u8], id: NodeId) {
         match self {
             Self::Small(entries) if entries.len() < SMALL_CHILDREN_THRESHOLD => {
                 entries.push((name.into(), id));

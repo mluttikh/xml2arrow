@@ -109,7 +109,7 @@ impl Parser {
 
     /// A parser for a version 2 file. Not public until that format is complete.
     #[cfg(test)]
-    pub(crate) fn from_mapping(mapping: &Mapping) -> std::result::Result<Self, lower_v2::NotYet> {
+    pub(crate) fn from_mapping(mapping: &Mapping) -> std::result::Result<Self, lower_v2::Refused> {
         Ok(Self {
             inner: Arc::new(Compiled {
                 config: None,
@@ -715,7 +715,11 @@ fn open_element<const READ_ATTRIBUTES: bool, const MAPPED: bool>(
             true => e.local_name().into_inner(),
             false => e.name().into_inner(),
         };
-        if engine.open_mapped(name)? {
+        let mut to = engine.find_mapped(name)?;
+        if to.as_choice().is_some() {
+            to = choose_mapped(e, decoder, engine, to)?;
+        }
+        if engine.open_mapped(to)? {
             parse_attributes_mapped(e, decoder, engine)?;
         }
         return Ok(());
@@ -893,6 +897,40 @@ fn parse_attributes_mapped(
         }
     }
     Ok(())
+}
+
+/// Finds where an element leads if that depends on its attributes, as with
+/// `p[@name='t']`.
+#[inline(never)]
+fn choose_mapped(
+    e: &BytesStart<'_>,
+    decoder: Decoder,
+    engine: &Engine,
+    mut to: NodeId,
+) -> Result<NodeId> {
+    let strip_namespaces = engine.options().strip_namespaces;
+    while let Some(choice) = engine.choice_mapped(to) {
+        to = choice.other;
+        for attribute in e.attributes() {
+            let attribute = attribute.map_err(Error::from_attribute)?;
+            let key = attribute.key.into_inner();
+            let name = match strip_namespaces {
+                true => attribute.key.local_name().into_inner(),
+                false => key,
+            };
+            let declares_prefix = name.len() != key.len() && key.starts_with(b"xmlns:");
+            if name != &*choice.attribute || declares_prefix {
+                continue;
+            }
+            // `x:id` and `id` together: the first one counts.
+            let value = attribute
+                .decoded_and_normalized_value(XmlVersion::Implicit1_0, decoder)
+                .map_err(Error::from_reader)?;
+            to = choice.values.get(value.as_bytes()).unwrap_or(choice.other);
+            break;
+        }
+    }
+    Ok(to)
 }
 
 /// The event loop for a `BufRead`, which copies each event into a buffer.

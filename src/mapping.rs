@@ -16,7 +16,7 @@ mod path;
 mod problem;
 mod yaml;
 
-pub(crate) use path::{Name, Step, meet};
+pub(crate) use path::{Name, Step};
 
 use path::Names;
 use problem::{At, Hint, Kind, Problem};
@@ -99,6 +99,8 @@ pub(crate) enum Info {
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct Read {
     pub places: Vec<Place>,
+    /// The paths as written, each with the `places` it can lead to.
+    pub paths: Vec<(String, Vec<usize>)>,
     pub data_type: Type,
     pub missing: Missing,
     pub whitespace: Whitespace,
@@ -119,6 +121,9 @@ pub(crate) struct Place {
     /// For a value from outside the row: how many of the steps lead to the
     /// element it shares with the row. The value holds until that ends.
     pub shared: Option<usize>,
+    /// For a value inside the row: which of the table's `rows` it starts from.
+    /// It is only for rows of that kind.
+    pub row: Option<usize>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
