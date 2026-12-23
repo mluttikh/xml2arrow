@@ -56,8 +56,8 @@ pub(crate) enum Side {
     New,
 }
 
-/// Reads the document with both. Empty if the output is the same, or if neither
-/// can read it.
+/// Reads the document with both. Empty if the output is the same. Fails if neither
+/// can read it: that must not pass for "no difference".
 pub(crate) fn diff(old: &Parser, new: &Parser, xml: &[u8]) -> Result<Vec<Difference>> {
     let failed = |side, error: Error| {
         let error = error.to_string();
@@ -65,7 +65,7 @@ pub(crate) fn diff(old: &Parser, new: &Parser, xml: &[u8]) -> Result<Vec<Differe
     };
     match (old.parse_slice(xml), new.parse_slice(xml)) {
         (Ok(old), Ok(new)) => diff_tables(&old, &new),
-        (Err(_), Err(_)) => Ok(Vec::new()),
+        (Err(_), Err(error)) => Err(error),
         (Err(error), Ok(_)) => failed(Side::Old, error),
         (Ok(_), Err(error)) => failed(Side::New, error),
     }

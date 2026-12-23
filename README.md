@@ -134,6 +134,10 @@ Load it with `Parser::from_yaml_file("config.yaml")?`, which reads both versions
 The format may still change in a later release. It is described in
 [docs/config-v2.md](docs/config-v2.md). Version 1 keeps working.
 
+The module `xml2arrow::tools` helps to get there: `describe` shows what is in a
+document, `check` names the paths of a config that find nothing in it, `migrate`
+converts a version 1 config, and `diff` compares the output of two configs.
+
 ### 2. Nested tables and `levels`
 
 When your XML has a parent–child relationship between tables, `levels` creates the
