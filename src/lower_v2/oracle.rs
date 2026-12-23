@@ -258,6 +258,13 @@ fn config(random: &mut Random) -> String {
                 let mut path = random
                     .pick(&["", "", "../", "../", "../../", "/r/"])
                     .to_string();
+                if random.one_in(8) {
+                    // Only for the first kind of row.
+                    path = format!("{}/", rows.split('"').next().unwrap());
+                    if path == "//" {
+                        path = "/".to_string();
+                    }
+                }
                 let steps = random.below(3);
                 for _ in 0..steps {
                     write!(path, "{}/", random.pick(elements)).unwrap();

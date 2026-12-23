@@ -632,7 +632,7 @@ impl Checker {
         for text in paths {
             let found = self.path(at, "path", text).map(|path| {
                 (0..rows.len())
-                    .map(|row| place(&path, row, rows))
+                    .filter_map(|row| place(&path, row, rows).transpose())
                     .collect::<Result<Vec<_>, _>>()
             });
             match found {
@@ -670,8 +670,9 @@ impl Checker {
 /// `Read::places` and `Read::paths`.
 type Places = (Vec<Place>, Vec<(String, Vec<usize>)>);
 
-/// Where `path` leads from a row of the kind `rows[index]`.
-fn place(path: &Path, index: usize, rows: &[Rows]) -> Result<Place, PathProblem> {
+/// Where `path` leads from a row of the kind `rows[index]`. `None` is nowhere:
+/// the path is for rows of another kind.
+fn place(path: &Path, index: usize, rows: &[Rows]) -> Result<Option<Place>, PathProblem> {
     let row = &rows[index];
     let start: &[Step] = match path.start {
         Start::Document => &[],
@@ -697,12 +698,18 @@ fn place(path: &Path, index: usize, rows: &[Rows]) -> Result<Place, PathProblem>
     let pairs = steps.iter().zip(&row.steps);
     let common = pairs.take_while(|(step, row)| step == row).count();
     if common == row.steps.len() {
-        return Ok(Place {
+        return Ok(Some(Place {
             steps,
             attribute,
             shared: None,
             row: Some(index),
-        });
+        }));
+    }
+    // `/r/a/x` with `rows: [/r/a, /r/b]`. Written from the top, it says itself
+    // which rows it is for.
+    let is_for = |other: &Rows| steps.starts_with(&other.steps);
+    if path.start == Start::Document && rows.iter().any(is_for) {
+        return Ok(None);
     }
 
     // The value comes from outside the row.
@@ -728,12 +735,12 @@ fn place(path: &Path, index: usize, rows: &[Rows]) -> Result<Place, PathProblem>
     if attribute.is_none() && rows.iter().any(|row| meet(&steps, &row.steps).around) {
         return Err(PathProblem::TextAroundRow);
     }
-    Ok(Place {
+    Ok(Some(Place {
         steps,
         attribute,
         shared: Some(common),
         row: None,
-    })
+    }))
 }
 
 // --- Single values ---
@@ -1545,8 +1552,8 @@ tables:
     #[case("/r/a", "{path: '../*'}", "could also lead into the row at '/r/a'")]
     #[case("/r/a", "{path: '../*/@x'}", "could also lead into the row at '/r/a'")]
     #[case("/r/a", "/r/**/@x", "could also lead into the row at '/r/a'")]
-    #[case("[/r/a, /r/b]", "/r/a/@x", "could also lead into the row at '/r/a'")]
-    #[case("[/r/a, /r/b]", "/r/a/x/@y", "could also lead into the row at '/r/a'")]
+    #[case("[/r/a, /r/b]", "../a/@x", "could also lead into the row at '/r/a'")]
+    #[case("[/r/a, /r/b]", "../*/x/@y", "could also lead into the row at '/r/a'")]
     #[case(
         "\"/r/p[@t='1']/a\"",
         "{path: \"/r/p[@u='2']/x\"}",

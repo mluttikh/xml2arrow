@@ -16,7 +16,7 @@ mod path;
 mod problem;
 mod yaml;
 
-pub(crate) use path::{Name, Step};
+pub(crate) use path::{Name, Step, is_name};
 
 use path::Names;
 use problem::{At, Hint, Kind, Problem};
