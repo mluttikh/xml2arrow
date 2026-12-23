@@ -201,8 +201,14 @@ cargo bench --bench parse_benchmark -- --baseline before 'parse_(tiny|small|wide
 - `src/lower_v1.rs` — the version 1 config rules, as a plan. **The only module
   that knows them.**
 - `src/mapping.rs`, `src/mapping/` — version 2 of the config format: reads a file
-  and checks it. **All version 2 validation lives here**, in `check.rs`. Not
-  connected to the parser yet.
+  and checks it. **All version 2 validation lives here**, in `check.rs`.
+- `src/lower_v2.rs` — a checked version 2 file, as a plan. Only tests can use it
+  so far. `src/lower_v2/oracle.rs` holds the engine against a second, simple
+  implementation of the rules on random configs; after a change to them, run it
+  with a few dozen values of `ORACLE_SEED`.
+- `src/engine/mapped.rs`, `src/engine/cell.rs` — the engine's steps under the
+  version 2 rules. The event loop is compiled separately for them (`MAPPED`), so
+  version 1 does not pay for them. Performance critical.
 - `src/engine.rs` — follows a plan through a document; rows, index columns,
   batches. Performance critical.
 - `src/columns.rs` — value buffers, conversion, Arrow builders. Performance critical.
