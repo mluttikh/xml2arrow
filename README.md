@@ -48,7 +48,7 @@ The YAML configuration defines which parts of the XML document become tables and
 how their fields are typed. The full schema is:
 
 ```yaml
-version: 1                     # Optional. This release rejects any other version.
+version: 1                     # Optional. For version 2, see below.
 parser_options:
   trim_text: <true|false>      # Trim the whitespace around an element's text
                                # (default: false). Whitespace inside the value stays.
@@ -111,6 +111,28 @@ only with `trim_text` — is the empty string `""`, just like an empty attribute
 exists and its string value is `""` (XPath, XML Schema), and PostgreSQL's
 `XMLTABLE` and JAXB read it the same way. To treat empty strings as null, map
 them afterwards (e.g. `nullif` in Arrow compute, Polars or pandas).
+
+#### Version 2 of the format (preview)
+
+A new version of the format is available to try. For each table it says which
+elements are the rows, and for each column where the value comes from. It also has
+things version 1 lacks: wildcards, conditions, dates and times, lists, namespaces,
+default values, and values from outside the row.
+
+```yaml
+version: 2-preview
+tables:
+  readings:
+    rows: /report/station/readings/reading
+    columns:
+      station: ../../@id
+      time:    {path: "@time", type: timestamp(ms)}
+      value:   {path: value, type: float64, nullable: true}
+```
+
+Load it with `Parser::from_yaml_file("config.yaml")?`, which reads both versions.
+The format may still change in a later release. It is described in
+[docs/config-v2.md](docs/config-v2.md). Version 1 keeps working.
 
 ### 2. Nested tables and `levels`
 

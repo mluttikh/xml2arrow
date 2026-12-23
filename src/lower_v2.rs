@@ -11,6 +11,7 @@ use arrow::datatypes::{DataType, Field, Schema};
 
 use crate::columns::arrow_type;
 use crate::config::DType;
+use crate::errors::{ConfigProblem, Error};
 use crate::mapping::{self, Info, Mapping, Read, Scalar, Source, Step, Type, Whitespace};
 use crate::plan::{
     CellRules, ColumnPlan, CounterPlan, DefaultValue, MappedPlan, MappedTable, Missing, NumberPlan,
@@ -38,7 +39,7 @@ impl fmt::Display for Refused {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::TooLarge => f.write_str(
-                "the paths can be combined in too many ways, because of '**' followed by '*', or \
+                "The paths can be combined in too many ways, because of '**' followed by '*', or \
                  conditions on many different attributes; use names instead where possible",
             ),
             Self::OnlyInInnerRows {
@@ -51,6 +52,14 @@ impl fmt::Display for Refused {
                  anything: it leads into another row of the same table, and values belong to the \
                  innermost row; use 'parent' to link the two rows"
             ),
+        }
+    }
+}
+
+impl From<Refused> for Error {
+    fn from(refused: Refused) -> Self {
+        Error::ConfigProblems {
+            problems: vec![ConfigProblem::new(refused)],
         }
     }
 }
@@ -1317,7 +1326,7 @@ tables:
         // After each further `*`, twice as many sets of places are possible.
         let lower_with = |stars: usize| {
             let rows = format!("/r/**/a{}", "/*".repeat(stars));
-            lower(&Mapping::from_yaml(&table(&rows, "v: '@i'")).unwrap())
+            lower(&Mapping::from_yaml(table(&rows, "v: '@i'")).unwrap())
         };
         assert!(lower_with(6).is_ok());
         assert_eq!(lower_with(40).err(), Some(Refused::TooLarge));

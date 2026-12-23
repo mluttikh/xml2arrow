@@ -242,6 +242,33 @@ pub enum Error {
         /// The specific problem found.
         reason: ConfigIssue,
     },
+    /// A version 2 configuration cannot be used. It is checked as a whole, so
+    /// this holds everything that is wrong with it, in the order of the file.
+    /// See [`Parser::from_yaml_str`](crate::Parser::from_yaml_str).
+    ConfigProblems {
+        /// At least one.
+        problems: Vec<ConfigProblem>,
+    },
+}
+
+/// One thing that is wrong with a version 2 configuration, for people to read:
+/// `Display` names the table, column and key, and usually what to write instead.
+///
+/// Opaque while version 2 is a preview, so that what can be wrong may still
+/// change.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConfigProblem(String);
+
+impl ConfigProblem {
+    pub(crate) fn new(problem: impl fmt::Display) -> Self {
+        Self(problem.to_string())
+    }
+}
+
+impl fmt::Display for ConfigProblem {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
 }
 
 /// Document coordinates locating a value-level failure.
@@ -459,8 +486,9 @@ pub enum ConfigIssue {
         /// How many output tables the config actually has.
         output_tables: usize,
     },
-    /// The config declares a `version` of the configuration format that this
-    /// release does not read.
+    /// The config declares a `version` of the configuration format that a
+    /// [`Config`](crate::Config) cannot hold. Version 2 is read by
+    /// [`Parser::from_yaml_str`](crate::Parser::from_yaml_str).
     UnsupportedConfigVersion {
         /// The version the config declares.
         version: u32,
@@ -557,7 +585,7 @@ impl fmt::Display for Error {
                 stop_paths_configured,
             } => {
                 let hint = if *stop_paths_configured {
-                    "check the xml_path spellings — and note that parser_options.stop_at_paths ends the parse early, so fields below a stop path never match"
+                    "check the xml_path spellings — and note that parser_options.stop_at_paths (options.stop_after in version 2) ends the parse early, so fields below a stop path never match"
                 } else {
                     "check the xml_path spellings"
                 };
@@ -586,13 +614,13 @@ impl fmt::Display for Error {
             } => {
                 write!(
                     f,
-                    "Value for field '{field}' at path {path} exceeded the configured maximum of {limit} bytes; raise parser_options.max_value_bytes (or set it to null) if values this large are expected"
+                    "Value for field '{field}' at path {path} exceeded the configured maximum of {limit} bytes; raise parser_options.max_value_bytes (or set it to null) if values this large are expected; in version 2 it is options.max_value_bytes"
                 )?;
                 write_location(f, location)
             }
             Error::TruncatedInput { open_elements } => write!(
                 f,
-                "Truncated document: input ended with {open_elements} element(s) still open; the rows parsed so far are incomplete and were discarded (set parser_options.allow_truncated_input to accept them)"
+                "Truncated document: input ended with {open_elements} element(s) still open; the rows parsed so far are incomplete and were discarded (set parser_options.allow_truncated_input to accept them, or options.truncated in version 2)"
             ),
             Error::ColumnTooLarge { table, field } => write!(
                 f,
@@ -617,6 +645,15 @@ impl fmt::Display for Error {
                 ),
             },
             Error::InvalidConfig { reason } => fmt::Display::fmt(reason, f),
+            Error::ConfigProblems { problems } => match &problems[..] {
+                [problem] => write!(f, "{problem}"),
+                _ => {
+                    write!(f, "The config has {} problems:", problems.len())?;
+                    problems
+                        .iter()
+                        .try_for_each(|problem| write!(f, "\n- {problem}"))
+                }
+            },
         }
     }
 }
@@ -624,9 +661,12 @@ impl fmt::Display for Error {
 impl fmt::Display for ConfigIssue {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            ConfigIssue::UnsupportedConfigVersion { version: 2 } => f.write_str(
+                "This config is written in version 2 of the configuration format, which a Config cannot hold; load it with Parser::from_yaml_file or Parser::from_yaml_str",
+            ),
             ConfigIssue::UnsupportedConfigVersion { version } => write!(
                 f,
-                "This config declares configuration version {version}, but this release of xml2arrow reads only version 1; it needs a newer release"
+                "This config declares configuration version {version}, but this release of xml2arrow reads only versions 1 and 2-preview; it needs a newer release"
             ),
             ConfigIssue::EmptyTableName => f.write_str("Table name must not be empty"),
             ConfigIssue::DuplicateTableName { name } => write!(f, "Duplicate table name '{name}'"),
@@ -812,6 +852,7 @@ impl From<Error> for PyErr {
                 UnsupportedConversionError::new_err(e.to_string())
             }
             e @ Error::InvalidConfig { .. } => InvalidConfigError::new_err(e.to_string()),
+            e @ Error::ConfigProblems { .. } => InvalidConfigError::new_err(e.to_string()),
         }
     }
 }
@@ -862,7 +903,8 @@ mod tests {
             | Error::RowIndexOverflow { .. }
             | Error::TruncatedInput { .. }
             | Error::UnsupportedConversion { .. }
-            | Error::InvalidConfig { .. } => {}
+            | Error::InvalidConfig { .. }
+            | Error::ConfigProblems { .. } => {}
         }
     }
 
@@ -1041,6 +1083,9 @@ mod tests {
             },
             Error::InvalidConfig {
                 reason: ConfigIssue::EmptyTableName,
+            },
+            Error::ConfigProblems {
+                problems: vec![ConfigProblem::new("one"), ConfigProblem::new("two")],
             },
         ]
     }

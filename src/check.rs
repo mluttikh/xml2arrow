@@ -606,7 +606,7 @@ mod tests {
             )
         };
         let check = |options, xml: &str| {
-            let mapping = Mapping::from_yaml(&yaml(options)).unwrap();
+            let mapping = Mapping::from_yaml(yaml(options)).unwrap();
             check(&mapping, xml.as_bytes()).unwrap()
         };
         let report = check("", "<r><b/>");

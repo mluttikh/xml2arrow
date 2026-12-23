@@ -260,6 +260,8 @@ pub xml2arrow::errors::Error::Arrow(arrow_schema::error::ArrowError)
 pub xml2arrow::errors::Error::ColumnTooLarge
 pub xml2arrow::errors::Error::ColumnTooLarge::field: alloc::sync::Arc<str>
 pub xml2arrow::errors::Error::ColumnTooLarge::table: alloc::sync::Arc<str>
+pub xml2arrow::errors::Error::ConfigProblems
+pub xml2arrow::errors::Error::ConfigProblems::problems: alloc::vec::Vec<xml2arrow::errors::ConfigProblem>
 pub xml2arrow::errors::Error::InvalidConfig
 pub xml2arrow::errors::Error::InvalidConfig::reason: xml2arrow::errors::ConfigIssue
 pub xml2arrow::errors::Error::Io(core::io::error::Error)
@@ -331,6 +333,24 @@ impl core::marker::Unpin for xml2arrow::errors::ParseKind
 impl core::marker::UnsafeUnpin for xml2arrow::errors::ParseKind
 impl core::panic::unwind_safe::RefUnwindSafe for xml2arrow::errors::ParseKind
 impl core::panic::unwind_safe::UnwindSafe for xml2arrow::errors::ParseKind
+pub struct xml2arrow::errors::ConfigProblem(_)
+impl core::clone::Clone for xml2arrow::errors::ConfigProblem
+pub fn xml2arrow::errors::ConfigProblem::clone(&self) -> xml2arrow::errors::ConfigProblem
+impl core::cmp::Eq for xml2arrow::errors::ConfigProblem
+impl core::cmp::PartialEq for xml2arrow::errors::ConfigProblem
+pub fn xml2arrow::errors::ConfigProblem::eq(&self, &xml2arrow::errors::ConfigProblem) -> bool
+impl core::fmt::Debug for xml2arrow::errors::ConfigProblem
+pub fn xml2arrow::errors::ConfigProblem::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::fmt::Display for xml2arrow::errors::ConfigProblem
+pub fn xml2arrow::errors::ConfigProblem::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::StructuralPartialEq for xml2arrow::errors::ConfigProblem
+impl core::marker::Freeze for xml2arrow::errors::ConfigProblem
+impl core::marker::Send for xml2arrow::errors::ConfigProblem
+impl core::marker::Sync for xml2arrow::errors::ConfigProblem
+impl core::marker::Unpin for xml2arrow::errors::ConfigProblem
+impl core::marker::UnsafeUnpin for xml2arrow::errors::ConfigProblem
+impl core::panic::unwind_safe::RefUnwindSafe for xml2arrow::errors::ConfigProblem
+impl core::panic::unwind_safe::UnwindSafe for xml2arrow::errors::ConfigProblem
 pub struct xml2arrow::errors::ErrorLocation
 pub xml2arrow::errors::ErrorLocation::position: core::option::Option<u64>
 pub xml2arrow::errors::ErrorLocation::row: core::option::Option<usize>
@@ -468,6 +488,8 @@ pub xml2arrow::Error::Arrow(arrow_schema::error::ArrowError)
 pub xml2arrow::Error::ColumnTooLarge
 pub xml2arrow::Error::ColumnTooLarge::field: alloc::sync::Arc<str>
 pub xml2arrow::Error::ColumnTooLarge::table: alloc::sync::Arc<str>
+pub xml2arrow::Error::ConfigProblems
+pub xml2arrow::Error::ConfigProblems::problems: alloc::vec::Vec<xml2arrow::errors::ConfigProblem>
 pub xml2arrow::Error::InvalidConfig
 pub xml2arrow::Error::InvalidConfig::reason: xml2arrow::errors::ConfigIssue
 pub xml2arrow::Error::Io(core::io::error::Error)
@@ -690,6 +712,8 @@ impl core::panic::unwind_safe::RefUnwindSafe for xml2arrow::config::FieldConfigB
 impl core::panic::unwind_safe::UnwindSafe for xml2arrow::config::FieldConfigBuilder
 pub struct xml2arrow::Parser
 impl xml2arrow::Parser
+pub fn xml2arrow::Parser::from_yaml_file(impl core::convert::AsRef<std::path::Path>) -> xml2arrow::errors::Result<Self>
+pub fn xml2arrow::Parser::from_yaml_str(&str) -> xml2arrow::errors::Result<Self>
 pub fn xml2arrow::Parser::into_batches<R: alloc::io::buf_read::BufRead>(self, R, xml2arrow::BatchOptions) -> xml2arrow::BatchStream<'static, xml2arrow::ReaderSource<R>>
 pub fn xml2arrow::Parser::into_single_table<R: alloc::io::buf_read::BufRead>(self, R, xml2arrow::BatchOptions) -> xml2arrow::errors::Result<xml2arrow::SingleTableReader<'static, xml2arrow::ReaderSource<R>>>
 pub fn xml2arrow::Parser::new(&xml2arrow::config::Config) -> xml2arrow::errors::Result<Self>

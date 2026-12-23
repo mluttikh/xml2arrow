@@ -7,6 +7,7 @@
 use std::io::BufRead;
 use std::iter::FusedIterator;
 use std::marker::PhantomData;
+use std::path::Path;
 use std::sync::Arc;
 
 use arrow::array::{RecordBatch, RecordBatchReader};
@@ -21,6 +22,7 @@ use quick_xml::events::{BytesRef, BytesStart, Event};
 use quick_xml::name::PrefixDeclaration;
 
 use crate::Config;
+use crate::config::is_version_1;
 use crate::engine::Engine;
 use crate::errors::ConfigIssue;
 use crate::errors::Error;
@@ -108,7 +110,69 @@ impl Parser {
     }
 
     /// A parser for a version 2 file. Not public until that format is complete.
-    #[cfg_attr(not(test), allow(dead_code))]
+    /// Loads a configuration file and compiles it into a reusable parser.
+    ///
+    /// The counterpart of [`Parser::from_yaml_str`] for a file; see there.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Io`] if the file cannot be read, and the errors of
+    /// [`Parser::from_yaml_str`].
+    pub fn from_yaml_file(path: impl AsRef<Path>) -> Result<Self> {
+        Self::from_yaml_bytes(&std::fs::read(path)?)
+    }
+
+    /// Compiles a configuration written in YAML into a reusable parser.
+    ///
+    /// Reads both versions of the configuration format; the `version` key in the
+    /// YAML says which one it is. For version 1 this is
+    /// [`Config::from_yaml_str`] followed by [`Parser::new`]. Version 2 has no
+    /// `Config`, so this and [`Parser::from_yaml_file`] are the only ways to load
+    /// it. The parser it gives works the same in every other respect.
+    ///
+    /// **Version 2 is a preview.** Its files say `version: 2-preview`, and a later
+    /// release may change what they mean. Such a release will refuse
+    /// `2-preview` files rather than read them differently. The format is
+    /// described in
+    /// [`docs/config-v2.md`](https://github.com/mluttikh/xml2arrow/blob/main/docs/config-v2.md).
+    ///
+    /// ```rust
+    /// use xml2arrow::Parser;
+    ///
+    /// let parser = Parser::from_yaml_str(r#"
+    /// version: 2-preview
+    /// tables:
+    ///   items:
+    ///     rows: /data/item
+    ///     columns:
+    ///       id:    "@id"
+    ///       value: {path: value, type: int32}
+    /// "#)?;
+    /// let tables = parser.parse_slice(br#"<data><item id="a"><value>1</value></item></data>"#)?;
+    /// assert_eq!(tables["items"].num_rows(), 1);
+    /// # Ok::<(), xml2arrow::Error>(())
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// *   [`Error::Yaml`]: the string is not valid YAML, or has a value of the
+    ///     wrong kind, such as a list instead of a map.
+    /// *   [`Error::ConfigProblems`]: everything that is wrong with a version 2
+    ///     configuration.
+    /// *   [`Error::InvalidConfig`] or [`Error::UnsupportedConversion`]: the first
+    ///     thing that is wrong with a version 1 configuration.
+    pub fn from_yaml_str(yaml: &str) -> Result<Self> {
+        Self::from_yaml_bytes(yaml.as_bytes())
+    }
+
+    fn from_yaml_bytes(yaml: &[u8]) -> Result<Self> {
+        if is_version_1(yaml) {
+            Self::new(&Config::from_yaml_bytes(yaml)?)
+        } else {
+            Ok(Self::from_mapping(&Mapping::from_yaml(yaml)?)?)
+        }
+    }
+
     pub(crate) fn from_mapping(mapping: &Mapping) -> std::result::Result<Self, lower_v2::Refused> {
         Ok(Self {
             inner: Arc::new(Compiled {
@@ -125,7 +189,8 @@ impl Parser {
     ///
     /// Hosts are expected to log these; the library never prints. Lints are
     /// advisory in every release they appear in and never change parsing
-    /// behavior.
+    /// behavior. A version 2 configuration has none: what would be one there is
+    /// an error.
     ///
     /// Computed on demand rather than cached in [`Parser::new`]: `Parser::new`'s
     /// fixed cost dominates parses of small documents, and callers typically
