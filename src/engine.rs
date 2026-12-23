@@ -9,9 +9,15 @@
 //! text, so none of them allocates, apart from growing the columns, and
 //! anything rare is kept out of line.
 
+mod cell;
+mod mapped;
+
 use std::sync::Arc;
 
-use arrow::array::{ArrayBuilder, ArrayRef, AsArray, RecordBatch, UInt32Builder};
+use arrow::array::{
+    ArrayBuilder, ArrayRef, ArrowPrimitiveType, AsArray, PrimitiveBuilder, RecordBatch,
+    UInt32Builder,
+};
 use arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use arrow::error::ArrowError;
 use indexmap::IndexMap;
@@ -19,6 +25,8 @@ use indexmap::IndexMap;
 use crate::columns::{Column, Kept, MAX_TEXT_BYTES, invalid};
 use crate::errors::{Error, ParseKind, Result, UnmatchedField};
 use crate::plan::{Node, NodeId, Options, Plan, TablePlan};
+
+use mapped::Mapped;
 
 /// Upper bound on `max_bytes_per_batch`.
 ///
@@ -56,6 +64,8 @@ pub(crate) struct Engine {
     in_document: bool,
     /// Whether any document of a session was completed.
     any_document: bool,
+    /// Set if [`Plan::mapped`] is.
+    mapped: Option<Box<Mapped>>,
 }
 
 struct Table {
@@ -65,7 +75,7 @@ struct Table {
     /// The leading index columns, aligned with [`TablePlan::counters`].
     ///
     /// [`TablePlan::counters`]: crate::plan::TablePlan::counters
-    indexes: Vec<Index>,
+    indexes: Vec<Index<UInt32Builder>>,
     /// Always zero for a structural table, so that it is never flushed.
     rows_in_batch: usize,
     /// The length of the values in the batch. Not the memory they take: short
@@ -79,8 +89,8 @@ struct Table {
 }
 
 #[derive(Default)]
-struct Index {
-    rows: UInt32Builder,
+struct Index<B> {
+    rows: B,
     kept: Kept,
 }
 
@@ -120,6 +130,7 @@ impl Engine {
             max_text_bytes: MAX_TEXT_BYTES,
             in_document: false,
             any_document: false,
+            mapped: plan.mapped.as_ref().map(|plan| Box::new(Mapped::new(plan))),
             plan,
         }
     }
@@ -133,7 +144,7 @@ impl Engine {
     /// numbers. `Err` is the table that already has a column of that name.
     pub fn add_document_column(&mut self, name: &str) -> std::result::Result<(), Arc<str>> {
         for (table, plan) in self.tables.iter_mut().zip(&self.plan.tables) {
-            if plan.is_structural() {
+            if plan.is_structural {
                 continue;
             }
             if plan.schema.column_with_name(name).is_some() {
@@ -166,6 +177,9 @@ impl Engine {
         for table in &mut self.tables {
             table.row = 0;
             table.before_document = (table.rows_in_batch, table.bytes_in_batch);
+        }
+        if let (Some(mapped), Some(plan)) = (&mut self.mapped, &self.plan.mapped) {
+            mapped.begin_document(plan);
         }
     }
 
@@ -216,6 +230,12 @@ impl Engine {
             }
             table.rows_in_batch = rows;
             table.bytes_in_batch = bytes;
+        }
+        if let Some(mapped) = &mut self.mapped {
+            mapped.undo_document();
+            for (index, table) in self.tables.iter().enumerate() {
+                mapped.undo_rows(index, table.rows_in_batch);
+            }
         }
     }
 
@@ -353,7 +373,7 @@ impl Engine {
         let plan = &self.plan.tables[table];
         // Nobody reads the values of a structural table, and it is never
         // flushed, so storing them would grow without bound.
-        if !plan.is_structural() {
+        if !plan.is_structural {
             // The sum over all columns, which is cheap, says when it is time to
             // look at each of them. Half the limit leaves room for this row.
             if self.tables[table].bytes_in_batch > self.max_text_bytes / 2 {
@@ -398,7 +418,13 @@ impl Engine {
     /// The table that reached a batch limit in the last step, if any.
     #[inline]
     pub fn take_full_table(&mut self) -> Option<usize> {
-        self.full_table.take()
+        let full = self.full_table.take();
+        if full.is_some()
+            && let Some(mapped) = &mut self.mapped
+        {
+            self.full_table = mapped.more_full_tables.pop();
+        }
+        full
     }
 
     /// The first table from `first` on that still has rows to hand out.
@@ -421,7 +447,10 @@ impl Engine {
             arrays.push(Arc::new(column.numbers.finish()));
         }
         for index in &mut state.indexes {
-            arrays.push(index.kept.join(Arc::new(index.rows.finish()))?);
+            arrays.push(index.finish()?);
+        }
+        if let Some(mapped) = &mut self.mapped {
+            mapped.finish_numbers(table, &mut arrays)?;
         }
         for column in columns.iter_mut() {
             arrays.push(column.finish()?);
@@ -436,6 +465,16 @@ impl Engine {
             for column in columns {
                 column.reserve(rows, bytes);
             }
+            if let Some(mapped) = &mut self.mapped {
+                mapped.reserve_numbers(table, rows);
+            }
+        }
+        if let Some(mapped) = &self.plan.mapped {
+            // The document column, if there is one, stays in front.
+            let first = arrays.len() - mapped.tables[table].order.len();
+            let made = arrays.split_off(first);
+            let order = &mapped.tables[table].order;
+            arrays.extend(order.iter().map(|&index| Arc::clone(&made[index])));
         }
         state.rows_in_batch = 0;
         state.bytes_in_batch = 0;
@@ -468,7 +507,7 @@ impl Engine {
         plan.tables
             .iter()
             .enumerate()
-            .filter(|(_, table)| !table.is_structural())
+            .filter(|(_, table)| !table.is_structural)
             .map(|(index, table)| {
                 let batch = self.flush(index, more_rows_expected)?;
                 Ok((table.name.to_string(), batch))
@@ -561,7 +600,11 @@ impl Engine {
     }
 }
 
-impl Index {
+impl<T: ArrowPrimitiveType> Index<PrimitiveBuilder<T>> {
+    fn finish(&mut self) -> Result<ArrayRef> {
+        self.kept.join(Arc::new(self.rows.finish()))
+    }
+
     fn undo_document(&mut self, rows: usize) {
         let keep = rows - self.kept.rows();
         if self.rows.len() == keep {

@@ -16,6 +16,7 @@ use arrow::datatypes::{FieldRef, SchemaRef};
 use fxhash::FxHashMap;
 
 use crate::config::DType;
+use crate::mapping::{OnRepeat, Whitespace};
 
 /// Everything `Parser::new` compiles, immutable and shared by all its parses.
 pub(crate) struct Plan {
@@ -26,6 +27,9 @@ pub(crate) struct Plan {
     /// The path tree; `NodeId::ROOT` is the document itself.
     pub nodes: Vec<Node>,
     pub options: Options,
+    /// Set if the version 2 rules apply. Then [`Node`] only holds the tree and
+    /// `stops`, and everything else to do is in here.
+    pub mapped: Option<Box<MappedPlan>>,
 }
 
 /// The parser options the engine reads, by their effect on it.
@@ -58,14 +62,9 @@ pub(crate) struct TablePlan {
     pub counters: Vec<Option<usize>>,
     /// This table's part of [`Plan::columns`].
     pub columns: Range<usize>,
-}
-
-impl TablePlan {
-    /// A table without columns only counts rows, for the index columns of the
-    /// tables inside it.
-    pub fn is_structural(&self) -> bool {
-        self.columns.is_empty()
-    }
+    /// Whether the table only counts rows, for the number columns of others,
+    /// and is no part of the output.
+    pub is_structural: bool,
 }
 
 pub(crate) struct ColumnPlan {
@@ -128,6 +127,91 @@ impl Plan {
     pub fn node(&self, id: NodeId) -> Option<&Node> {
         self.nodes.get(id.index())
     }
+}
+
+// --- Version 2 ---
+
+/// What the version 2 rules add to a [`Plan`].
+pub(crate) struct MappedPlan {
+    /// Aligned with [`Plan::nodes`].
+    pub actions: Vec<Actions>,
+    /// Aligned with [`Plan::columns`].
+    pub rules: Vec<CellRules>,
+    pub counters: Vec<CounterPlan>,
+    /// Aligned with [`Plan::tables`].
+    pub tables: Vec<MappedTable>,
+}
+
+/// What to do at an element or attribute.
+///
+/// At a start tag the engine takes the fields in the order they have here. At an
+/// end tag it takes `forgets` and `rows`.
+#[derive(Default)]
+pub(crate) struct Actions {
+    /// A column that reads its text and accepts no elements in there.
+    pub plain: Option<usize>,
+    /// Columns that remember a value from inside this element, for as long as it
+    /// is open. With which of their scopes that is.
+    pub forgets: Vec<(usize, usize)>,
+    /// Counters that start at 0 inside this element.
+    pub restarts: Vec<usize>,
+    /// Counters of the tables in `rows`.
+    pub counts: Vec<usize>,
+    /// Columns for which the element or attribute is a place to read.
+    pub takes: Vec<(usize, Option<usize>)>,
+    /// Those of them that take the element's own text only.
+    pub text: Vec<usize>,
+    /// Those of them that also take the text of the elements inside it.
+    pub whole: Vec<usize>,
+    /// Tables of which this element is a row.
+    pub rows: Vec<usize>,
+}
+
+/// How the text of a column becomes its value.
+pub(crate) struct CellRules {
+    /// The elements the column shares with its rows, for values from outside the
+    /// row, as how deep each of them lies.
+    pub scopes: Vec<usize>,
+    pub is_text: bool,
+    pub whitespace: Whitespace,
+    pub on_repeat: OnRepeat,
+    pub max_value_bytes: usize,
+    pub null_values: Vec<Vec<u8>>,
+    pub invalid_is_missing: bool,
+    pub missing: Missing,
+}
+
+pub(crate) enum Missing {
+    Error,
+    Null,
+    Default(Box<DefaultValue>),
+}
+
+pub(crate) struct DefaultValue {
+    pub text: Vec<u8>,
+    /// The column's, but without scale and offset: a default is final.
+    pub plan: ColumnPlan,
+}
+
+/// Something that numbers the rows of a table.
+pub(crate) struct CounterPlan {
+    pub table: usize,
+    /// A key is never used twice, not even in a session, and is a `u64`. The
+    /// other kind, a position, starts again in every document and in the
+    /// elements that say so, and is a `u32`.
+    pub is_key: bool,
+}
+
+pub(crate) struct MappedTable {
+    /// The columns that are filled from a counter.
+    pub numbers: Vec<NumberPlan>,
+    /// The arrays of a batch are made in the order numbers, values. This says
+    /// which of them comes first, second and so on in the schema.
+    pub order: Vec<usize>,
+}
+
+pub(crate) struct NumberPlan {
+    pub counter: usize,
 }
 
 /// Column numbers. Nearly always none or one, which then need no allocation and

@@ -123,6 +123,7 @@ pub(crate) fn lower(config: &Config) -> Plan {
                 counters: (0..table.levels.len())
                     .map(|level| open.get(level).copied())
                     .collect(),
+                is_structural: columns.is_empty(),
                 columns,
             }
         })
@@ -144,6 +145,7 @@ pub(crate) fn lower(config: &Config) -> Plan {
             has_stop_paths: !options.stop_at_paths.is_empty(),
         },
         nodes: tree.nodes,
+        mapped: None,
     }
 }
 

@@ -16,6 +16,7 @@ use quick_xml::Reader;
 use quick_xml::XmlVersion;
 use quick_xml::encoding::Decoder;
 use quick_xml::escape;
+use quick_xml::events::attributes::Attribute;
 use quick_xml::events::{BytesRef, BytesStart, Event};
 
 use crate::Config;
@@ -27,6 +28,8 @@ use crate::lint::Lint;
 use crate::lower_v1;
 use crate::plan::NodeId;
 use crate::plan::Plan;
+#[cfg(test)]
+use crate::{lower_v2, mapping::Mapping};
 
 /// A reusable, pre-compiled parser for a single [`Config`].
 ///
@@ -72,7 +75,8 @@ pub struct Parser {
 /// every parse the parser serves.
 struct Compiled {
     /// Kept for [`Parser::warnings`], which is about the config as written.
-    config: Config,
+    /// Version 2 has no lints.
+    config: Option<Config>,
     plan: Arc<Plan>,
 }
 
@@ -97,8 +101,19 @@ impl Parser {
         config.validate()?;
         Ok(Self {
             inner: Arc::new(Compiled {
-                config: config.clone(),
+                config: Some(config.clone()),
                 plan: Arc::new(lower_v1::lower(config)),
+            }),
+        })
+    }
+
+    /// A parser for a version 2 file. Not public until that format is complete.
+    #[cfg(test)]
+    pub(crate) fn from_mapping(mapping: &Mapping) -> std::result::Result<Self, lower_v2::NotYet> {
+        Ok(Self {
+            inner: Arc::new(Compiled {
+                config: None,
+                plan: Arc::new(lower_v2::lower(mapping)?),
             }),
         })
     }
@@ -133,7 +148,8 @@ impl Parser {
     /// ```
     #[must_use]
     pub fn warnings(&self) -> Vec<Lint> {
-        self.inner.config.lint()
+        let config = self.inner.config.as_ref();
+        config.map_or_else(Vec::new, Config::lint)
     }
 
     /// Returns the output schema of `table` without parsing any document.
@@ -425,7 +441,7 @@ impl Parser {
     /// `SingleTableRequired` config error.
     fn single_output_table_schema(&self) -> Result<SchemaRef> {
         let tables = self.inner.plan.tables.iter();
-        let mut output_tables = tables.filter(|table| !table.is_structural());
+        let mut output_tables = tables.filter(|table| !table.is_structural);
         let first = output_tables.next();
         match (first, output_tables.next()) {
             (Some(table), None) => Ok(table.schema.clone()),
@@ -465,10 +481,14 @@ impl Parser {
     pub(crate) fn read(&self, xml: impl BufRead, engine: &mut Engine) -> Result<()> {
         let mut reader = Reader::from_reader(xml);
         self.configure_reader(&mut reader);
-        if self.inner.plan.options.reads_attributes {
-            process_xml_events::<_, true>(&mut reader, engine)
+        let plan = &self.inner.plan;
+        if plan.mapped.is_some() {
+            engine.start_document_mapped();
+            process_xml_events::<_, true, true>(&mut reader, engine)
+        } else if plan.options.reads_attributes {
+            process_xml_events::<_, true, false>(&mut reader, engine)
         } else {
-            process_xml_events::<_, false>(&mut reader, engine)
+            process_xml_events::<_, false, false>(&mut reader, engine)
         }
         .map_err(|e| e.with_position(reader.buffer_position()))
     }
@@ -477,10 +497,14 @@ impl Parser {
     pub(crate) fn read_slice(&self, xml: &[u8], engine: &mut Engine) -> Result<()> {
         let mut reader = Reader::from_reader(xml);
         self.configure_reader(&mut reader);
-        if self.inner.plan.options.reads_attributes {
-            process_xml_events_slice::<true>(&mut reader, engine)
+        let plan = &self.inner.plan;
+        if plan.mapped.is_some() {
+            engine.start_document_mapped();
+            process_xml_events_slice::<true, true>(&mut reader, engine)
+        } else if plan.options.reads_attributes {
+            process_xml_events_slice::<true, false>(&mut reader, engine)
         } else {
-            process_xml_events_slice::<false>(&mut reader, engine)
+            process_xml_events_slice::<false, false>(&mut reader, engine)
         }
         .map_err(|e| e.with_position(reader.buffer_position()))
     }
@@ -489,7 +513,7 @@ impl Parser {
     /// output, so for them it is `None` too.
     pub(crate) fn output_table(&self, name: &str) -> Option<usize> {
         let mut tables = self.inner.plan.tables.iter();
-        tables.position(|table| &*table.name == name && !table.is_structural())
+        tables.position(|table| &*table.name == name && !table.is_structural)
     }
 }
 
@@ -617,29 +641,39 @@ enum LoopAction {
 
 /// Passes one XML event on to the engine.
 ///
+/// `MAPPED` is for the version 2 rules, which have steps of their own. Being a
+/// constant, it leaves nothing behind in the code for version 1.
+///
 /// `inline(always)`, because this runs for every event and exists to be written
 /// once, not to be called: when the inliner declined it, everything took about
 /// 6% more instructions. Its size is kept down for the same reason, with
 /// anything rare in a function of its own. CI checks that it has no symbol,
 /// which means it was inlined.
 #[inline(always)]
-fn handle_event<const READ_ATTRIBUTES: bool>(
+fn handle_event<const READ_ATTRIBUTES: bool, const MAPPED: bool>(
     event: Event<'_>,
     decoder: Decoder,
     engine: &mut Engine,
 ) -> Result<LoopAction> {
     match event {
-        Event::Start(e) => open_element::<READ_ATTRIBUTES>(&e, decoder, engine)?,
+        Event::Start(e) => open_element::<READ_ATTRIBUTES, MAPPED>(&e, decoder, engine)?,
         Event::Empty(e) => {
-            open_element::<READ_ATTRIBUTES>(&e, decoder, engine)?;
-            return close_element(engine);
+            open_element::<READ_ATTRIBUTES, MAPPED>(&e, decoder, engine)?;
+            return close_element::<MAPPED>(engine);
         }
-        Event::End(_) => return close_element(engine),
+        Event::End(_) => return close_element::<MAPPED>(engine),
+        Event::Text(e) if MAPPED => engine.text_mapped(&e, true)?,
+        Event::CData(e) if MAPPED => engine.text_mapped(&e, false)?,
+        Event::GeneralRef(e) if MAPPED => {
+            if engine.is_reading_text_mapped() {
+                handle_general_ref::<true>(e, engine)?;
+            }
+        }
         Event::Text(e) => engine.text(&e, true),
         Event::CData(e) => engine.text(&e, false),
         Event::GeneralRef(e) => {
             if engine.is_known() {
-                handle_general_ref(e, engine)?;
+                handle_general_ref::<false>(e, engine)?;
             }
         }
         Event::Eof => {
@@ -651,6 +685,10 @@ fn handle_event<const READ_ATTRIBUTES: bool>(
             if open_elements > 0 && !engine.options().allow_truncated_input {
                 return Err(Error::TruncatedInput { open_elements });
             }
+            // If it broke off, the row for the whole document is not complete.
+            if MAPPED && open_elements == 0 {
+                engine.end_document_mapped()?;
+            }
             return Ok(LoopAction::Break);
         }
         _ => (),
@@ -658,15 +696,30 @@ fn handle_event<const READ_ATTRIBUTES: bool>(
     Ok(LoopAction::Continue)
 }
 
+/// Not inlined, so that `BatchStream::next` stays small for version 1.
+#[inline(never)]
+fn step_mapped(event: Event<'_>, decoder: Decoder, engine: &mut Engine) -> Result<LoopAction> {
+    handle_event::<true, true>(event, decoder, engine)
+}
+
 #[inline(always)]
-fn open_element<const READ_ATTRIBUTES: bool>(
+fn open_element<const READ_ATTRIBUTES: bool, const MAPPED: bool>(
     e: &BytesStart<'_>,
     decoder: Decoder,
     engine: &mut Engine,
 ) -> Result<()> {
     // The full name needs no search for a colon, which is why it is the faster
     // of the two for documents without prefixes.
-    let has_attributes = if engine.options().strip_namespaces {
+    let has_attributes = if MAPPED {
+        let name = match engine.options().strip_namespaces {
+            true => e.local_name().into_inner(),
+            false => e.name().into_inner(),
+        };
+        if engine.open_mapped(name)? {
+            parse_attributes_mapped(e, decoder, engine)?;
+        }
+        return Ok(());
+    } else if engine.options().strip_namespaces {
         engine.open(e.local_name().into_inner())?
     } else {
         engine.open(e.name().into_inner())?
@@ -678,8 +731,13 @@ fn open_element<const READ_ATTRIBUTES: bool>(
 }
 
 #[inline(always)]
-fn close_element(engine: &mut Engine) -> Result<LoopAction> {
-    Ok(if engine.close()? {
+fn close_element<const MAPPED: bool>(engine: &mut Engine) -> Result<LoopAction> {
+    let is_done = if MAPPED {
+        engine.close_mapped()?
+    } else {
+        engine.close()?
+    };
+    Ok(if is_done {
         LoopAction::Break
     } else {
         LoopAction::Continue
@@ -692,20 +750,26 @@ fn close_element(engine: &mut Engine) -> Result<LoopAction> {
 /// Anything else would need a DTD. Dropping it would corrupt the value, so it is
 /// an error, but only if a column takes the text here.
 #[inline(never)]
-fn handle_general_ref(e: BytesRef<'_>, engine: &mut Engine) -> Result<()> {
+fn handle_general_ref<const MAPPED: bool>(e: BytesRef<'_>, engine: &mut Engine) -> Result<()> {
+    let text = |engine: &mut Engine, text: &str| {
+        if MAPPED {
+            return engine.text_mapped(text.as_bytes(), false);
+        }
+        engine.text(text.as_bytes(), false);
+        Ok(())
+    };
     if let Some(ch) = e.resolve_char_ref().map_err(Error::from_reader)? {
-        engine.text(ch.encode_utf8(&mut [0u8; 4]).as_bytes(), false);
-        return Ok(());
+        return text(engine, ch.encode_utf8(&mut [0u8; 4]));
     }
     // The predefined names are ASCII, so invalid UTF-8 is simply not one.
     let resolved = std::str::from_utf8(&e)
         .ok()
         .and_then(escape::resolve_predefined_entity);
     match resolved {
-        Some(text) => engine.text(text.as_bytes(), false),
-        None => engine.unresolved_reference(&e)?,
+        Some(resolved) => text(engine, resolved),
+        None if MAPPED => engine.unresolved_reference_mapped(&e),
+        None => engine.unresolved_reference(&e),
     }
-    Ok(())
 }
 
 /// A second value for an attribute's path within one row. As for elements, that
@@ -780,8 +844,59 @@ fn parse_attributes(e: &BytesStart<'_>, decoder: Decoder, engine: &mut Engine) -
     Ok(())
 }
 
+/// [`parse_attributes`] under the version 2 rules, where whitespace around an
+/// attribute's value is trimmed too, unless it is written as a reference.
+#[inline(never)]
+fn parse_attributes_mapped(
+    e: &BytesStart<'_>,
+    decoder: Decoder,
+    engine: &mut Engine,
+) -> Result<()> {
+    let strip_namespaces = engine.options().strip_namespaces;
+    for attribute in e.attributes() {
+        let attribute = attribute.map_err(Error::from_attribute)?;
+        let key = attribute.key.into_inner();
+        let name = match strip_namespaces {
+            true => attribute.key.local_name().into_inner(),
+            false => key,
+        };
+        let Some(id) = engine.attribute(name) else {
+            continue;
+        };
+        // `xmlns:id="..."` declares a prefix. It is not an attribute called `id`.
+        if name.len() != key.len() && key.starts_with(b"xmlns:") {
+            continue;
+        }
+        engine.begin_attribute_mapped(id)?;
+        let normalize = |raw: &[u8], engine: &mut Engine, literal| {
+            let part = Attribute {
+                key: attribute.key,
+                value: raw.into(),
+            };
+            let value = part
+                .decoded_and_normalized_value(XmlVersion::Implicit1_0, decoder)
+                .map_err(Error::from_reader)?;
+            engine.attribute_value_mapped(id, value.as_bytes(), literal)
+        };
+        let raw = attribute.value.as_ref();
+        if raw.contains(&b'&') {
+            // Once a reference is resolved, its whitespace looks like any
+            // other. So whitespace goes on its own, and the rest as if it were
+            // CDATA.
+            for part in raw.chunk_by(|a, b| a.is_ascii_whitespace() == b.is_ascii_whitespace()) {
+                normalize(part, engine, part[0].is_ascii_whitespace())?;
+            }
+        } else if raw.iter().any(|b| matches!(b, b'\t' | b'\r' | b'\n')) {
+            normalize(raw, engine, true)?;
+        } else {
+            engine.attribute_value_mapped(id, raw, true)?;
+        }
+    }
+    Ok(())
+}
+
 /// The event loop for a `BufRead`, which copies each event into a buffer.
-fn process_xml_events<B: BufRead, const READ_ATTRIBUTES: bool>(
+fn process_xml_events<B: BufRead, const READ_ATTRIBUTES: bool, const MAPPED: bool>(
     reader: &mut Reader<B>,
     engine: &mut Engine,
 ) -> Result<()> {
@@ -792,7 +907,7 @@ fn process_xml_events<B: BufRead, const READ_ATTRIBUTES: bool>(
         let event = reader
             .read_event_into(&mut buf)
             .map_err(Error::from_reader)?;
-        if handle_event::<READ_ATTRIBUTES>(event, decoder, engine)? == LoopAction::Break {
+        if handle_event::<READ_ATTRIBUTES, MAPPED>(event, decoder, engine)? == LoopAction::Break {
             return Ok(());
         }
         buf.clear();
@@ -800,14 +915,14 @@ fn process_xml_events<B: BufRead, const READ_ATTRIBUTES: bool>(
 }
 
 /// The event loop for a slice, where events borrow from the input.
-fn process_xml_events_slice<const READ_ATTRIBUTES: bool>(
+fn process_xml_events_slice<const READ_ATTRIBUTES: bool, const MAPPED: bool>(
     reader: &mut Reader<&[u8]>,
     engine: &mut Engine,
 ) -> Result<()> {
     let decoder = reader.decoder();
     loop {
         let event = reader.read_event().map_err(Error::from_reader)?;
-        if handle_event::<READ_ATTRIBUTES>(event, decoder, engine)? == LoopAction::Break {
+        if handle_event::<READ_ATTRIBUTES, MAPPED>(event, decoder, engine)? == LoopAction::Break {
             return Ok(());
         }
     }
@@ -978,7 +1093,7 @@ impl EventSource for SliceSource<'_> {
 }
 
 /// Where the streaming loop is in its lifecycle.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum StreamState {
     /// Reading events; batches are emitted on threshold crossings.
     Running,
@@ -1043,14 +1158,18 @@ pub struct BatchStream<'p, S> {
 impl<'p, S: EventSource> BatchStream<'p, S> {
     fn new(parser: Parser, source: S, options: BatchOptions) -> Self {
         let decoder = source.decoder();
+        let mut engine = Engine::new(
+            Arc::clone(&parser.inner.plan),
+            options.max_rows_per_batch,
+            options.max_bytes_per_batch,
+        );
+        if parser.inner.plan.mapped.is_some() {
+            engine.start_document_mapped();
+        }
         Self {
             source,
             decoder,
-            engine: Engine::new(
-                Arc::clone(&parser.inner.plan),
-                options.max_rows_per_batch,
-                options.max_bytes_per_batch,
-            ),
+            engine,
             state: StreamState::Running,
             parser,
             _parser_lifetime: PhantomData,
@@ -1068,6 +1187,14 @@ impl<'p, S: EventSource> BatchStream<'p, S> {
             table: Arc::clone(&self.parser.inner.plan.tables[table_idx].name),
             batch,
         })
+    }
+
+    fn flush_full_table(&mut self, table_idx: usize) -> Result<TableBatch> {
+        let item = self.flush_table(table_idx, true);
+        if item.is_err() {
+            self.state = StreamState::Done;
+        }
+        item
     }
 
     /// Yields the next non-empty leftover table during the drain phase,
@@ -1100,6 +1227,13 @@ impl<'p, S: EventSource> Iterator for BatchStream<'p, S> {
     type Item = Result<TableBatch>;
 
     fn next(&mut self) -> Option<Self::Item> {
+        // Under the version 2 rules one step can fill several tables. The rest
+        // of them go out before the next step.
+        if self.state != StreamState::Done
+            && let Some(table_idx) = self.engine.take_full_table()
+        {
+            return Some(self.flush_full_table(table_idx));
+        }
         loop {
             match self.state {
                 StreamState::Done => return None,
@@ -1117,10 +1251,13 @@ impl<'p, S: EventSource> Iterator for BatchStream<'p, S> {
                     // event buys a single public stream type per source.
                     // Keep the surrounding read/Break discipline in lockstep
                     // with `process_xml_events` / `process_xml_events_slice`.
-                    let handled = if self.parser.inner.plan.options.reads_attributes {
-                        handle_event::<true>(event, self.decoder, &mut self.engine)
+                    let plan = &self.parser.inner.plan;
+                    let handled = if plan.mapped.is_some() {
+                        step_mapped(event, self.decoder, &mut self.engine)
+                    } else if plan.options.reads_attributes {
+                        handle_event::<true, false>(event, self.decoder, &mut self.engine)
                     } else {
-                        handle_event::<false>(event, self.decoder, &mut self.engine)
+                        handle_event::<false, false>(event, self.decoder, &mut self.engine)
                     };
                     let action = match handled {
                         Ok(action) => action,
@@ -1139,13 +1276,7 @@ impl<'p, S: EventSource> Iterator for BatchStream<'p, S> {
                         self.state = StreamState::Draining { next_table: 0 };
                     }
                     if let Some(table_idx) = self.engine.take_full_table() {
-                        return match self.flush_table(table_idx, true) {
-                            Ok(item) => Some(Ok(item)),
-                            Err(e) => {
-                                self.state = StreamState::Done;
-                                Some(Err(e))
-                            }
-                        };
+                        return Some(self.flush_full_table(table_idx));
                     }
                 }
             }

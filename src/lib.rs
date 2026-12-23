@@ -37,6 +37,8 @@ pub use lint::Lint;
 mod columns;
 mod engine;
 mod lower_v1;
+#[cfg_attr(not(test), expect(dead_code))]
+mod lower_v2;
 // Nothing uses it outside the tests until it can be turned into a plan.
 #[cfg_attr(not(test), expect(dead_code))]
 mod mapping;
