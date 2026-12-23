@@ -1721,7 +1721,7 @@ tables:
                 let at = random(letters.len());
                 letters[at] = pieces[random(pieces.len())].to_string();
             }
-            match Mapping::from_yaml(&letters.concat()) {
+            match Mapping::from_yaml(letters.concat()) {
                 Ok(_) => accepted += 1,
                 Err(Refused::Problems(problems)) => {
                     refused += 1;
