@@ -356,6 +356,8 @@ path can still name `@xmlns:id` in full.
   [version 2 of the format](docs/config-v2.md).
 - The new module `tools` has `describe`, `check`, `migrate` and `diff`, for writing a
   version 2 config and for converting one from version 1.
+- `schema/config-v2-preview.json` is a JSON Schema for version 2 configs, for
+  completion and checks in an editor.
 - A `Config` still is version 1 only. For a version 2 file its error now names these
   functions.
 - `Error` has a new variant, `ConfigProblems`, only for version 2 files.

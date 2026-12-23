@@ -63,6 +63,11 @@ pub(crate) enum Note {
     ChecksOff { option: &'static str },
 }
 
+/// With this comment at the top, editors that use the YAML language server, such
+/// as VS Code with the YAML extension, complete keys and mark mistakes.
+const SCHEMA_LINE: &str = "# yaml-language-server: $schema=\
+    https://raw.githubusercontent.com/mluttikh/xml2arrow/main/schema/config-v2-preview.json";
+
 /// `config` has to be valid. The error is for a config of which nothing can be
 /// written: it says what is wrong with each table.
 pub(crate) fn migrate(config: &Config) -> Result<Migration, Vec<Note>> {
@@ -89,7 +94,7 @@ pub(crate) fn migrate(config: &Config) -> Result<Migration, Vec<Note>> {
         return Err(migrator.notes);
     }
 
-    let mut yaml = "version: 2-preview\n".to_string();
+    let mut yaml = format!("{SCHEMA_LINE}\nversion: 2-preview\n");
     yaml.push_str(&migrator.options());
     yaml.push_str(match options.trim_text {
         true => "defaults: {text: own}\n",
@@ -515,6 +520,7 @@ mod tests {
     use crate::diff::diff;
     use crate::errors::ParseKind;
     use crate::mapping::Mapping;
+    use crate::mapping::schema::assert_agrees;
     use crate::{Error, Parser};
     use rstest::rstest;
 
@@ -523,6 +529,7 @@ mod tests {
     }
 
     fn new_parser(yaml: &str) -> Parser {
+        assert_agrees(yaml);
         let mapping = Mapping::from_yaml(yaml).unwrap_or_else(|e| panic!("{e:?}\n{yaml}"));
         Parser::from_mapping(&mapping).unwrap_or_else(|e| panic!("{e}\n{yaml}"))
     }
@@ -744,7 +751,7 @@ tables:
       year: {path: "/report/header/date/@year", type: int16, nullable: true}
 "#;
         let migration = migrate(&config).unwrap();
-        assert_eq!(migration.yaml, expected);
+        assert_eq!(migration.yaml, format!("{SCHEMA_LINE}\n{expected}"));
         assert_eq!(migration.notes, []);
         new_parser(expected);
     }
@@ -774,7 +781,7 @@ tables:
       a: {path: ., nullable: true}
       b: {path: \"@b\", whitespace: keep, nullable: true}
 ";
-        assert_eq!(migration.yaml, expected);
+        assert_eq!(migration.yaml, format!("{SCHEMA_LINE}\n{expected}"));
         let option = "validate_attributes";
         assert_eq!(migration.notes, [Note::ChecksOff { option }]);
         new_parser(expected);
