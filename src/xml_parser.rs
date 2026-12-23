@@ -29,7 +29,6 @@ use crate::lint::Lint;
 use crate::lower_v1;
 use crate::plan::Plan;
 use crate::plan::{Choice, NodeId};
-#[cfg(test)]
 use crate::{lower_v2, mapping::Mapping};
 
 /// A reusable, pre-compiled parser for a single [`Config`].
@@ -109,7 +108,7 @@ impl Parser {
     }
 
     /// A parser for a version 2 file. Not public until that format is complete.
-    #[cfg(test)]
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn from_mapping(mapping: &Mapping) -> std::result::Result<Self, lower_v2::Refused> {
         Ok(Self {
             inner: Arc::new(Compiled {
