@@ -407,6 +407,28 @@ or in a session in none of the documents. It lists every such column.
 
 **`truncated: accept`** keeps the finished rows of a document that breaks off.
 
+## In an editor
+
+There is a [JSON Schema](../schema/config-v2-preview.json) for the format. With this
+line at the top of a config, an editor completes keys, explains them, and marks
+mistakes while you type:
+
+```yaml
+# yaml-language-server: $schema=https://raw.githubusercontent.com/mluttikh/xml2arrow/main/schema/config-v2-preview.json
+version: 2-preview
+tables:
+  items:
+    rows: /data/item
+    columns: {id: "@id"}
+```
+
+This works in editors that use the YAML language server, such as VS Code with the
+YAML extension by Red Hat. `migrate` writes the line for you.
+
+The schema knows keys, types and words. Whether a path makes sense, and whether
+settings go together, shows when the file loads, or with `check`. It asks for numbers
+and booleans without quotes, although quoted ones load too.
+
 ## Tools
 
 The module `xml2arrow::tools` helps to write a config. The tools read a document into

@@ -1,0 +1,205 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "$id": "https://raw.githubusercontent.com/mluttikh/xml2arrow/main/schema/config-v2-preview.json",
+  "title": "xml2arrow config, version 2 (preview)",
+  "description": "Which elements of an XML document become rows of a table, and where each column gets its value. See https://github.com/mluttikh/xml2arrow/blob/main/docs/config-v2.md",
+  "type": "object",
+  "required": ["version", "tables"],
+  "additionalProperties": false,
+  "properties": {
+    "version": {
+      "description": "The version of the format. '2-preview' until it is final.",
+      "const": "2-preview"
+    },
+    "options": {"$ref": "#/definitions/options"},
+    "defaults": {"$ref": "#/definitions/defaults"},
+    "tables": {
+      "description": "The tables by name, in the order of the output.",
+      "type": "object",
+      "minProperties": 1,
+      "propertyNames": {"minLength": 1},
+      "additionalProperties": {"$ref": "#/definitions/table"}
+    }
+  },
+  "definitions": {
+    "table": {
+      "type": "object",
+      "required": ["rows", "columns"],
+      "additionalProperties": false,
+      "properties": {
+        "rows": {
+          "description": "The path of the row element from the top of the document, or a list of such paths. '/' is one row for the whole document.",
+          "anyOf": [
+            {"$ref": "#/definitions/rowPath"},
+            {"type": "array", "minItems": 1, "items": {"$ref": "#/definitions/rowPath"}}
+          ]
+        },
+        "columns": {
+          "description": "The columns by name. '{}' is for a table that only counts its rows, for 'position', 'key' and 'parent'; it is left out of the output.",
+          "type": "object",
+          "propertyNames": {"minLength": 1},
+          "additionalProperties": {"$ref": "#/definitions/column"}
+        },
+        "defaults": {"$ref": "#/definitions/defaults"}
+      }
+    },
+    "rowPath": {"type": "string", "pattern": "^/"},
+    "path": {"type": "string", "minLength": 1},
+    "column": {
+      "description": "A path, or a map with one of 'path', 'key', 'parent', 'position' and 'info'.",
+      "anyOf": [{"$ref": "#/definitions/path"}, {"$ref": "#/definitions/block"}]
+    },
+    "block": {
+      "type": "object",
+      "additionalProperties": false,
+      "oneOf": [
+        {"required": ["path"]},
+        {"required": ["key"]},
+        {"required": ["parent"]},
+        {"required": ["position"]},
+        {"required": ["info"]}
+      ],
+      "dependencies": {
+        "type": ["path"],
+        "nullable": ["path"],
+        "default": ["path"],
+        "whitespace": ["path"],
+        "text": ["path"],
+        "on_repeat": ["path"],
+        "on_invalid": ["path"],
+        "null_values": ["path"],
+        "scale": ["path"],
+        "offset": ["path"],
+        "in": ["position"]
+      },
+      "properties": {
+        "path": {
+          "description": "Where the value is, seen from the row: 'name', '@id', 'a/@id', '.' for the row itself, '../@unit' outside the row, or '/report/@date' from the top. A list means any of these.",
+          "anyOf": [
+            {"$ref": "#/definitions/path"},
+            {"type": "array", "minItems": 1, "items": {"$ref": "#/definitions/path"}}
+          ]
+        },
+        "key": {
+          "description": "The number of the row of this table that the row is, or lies in. Use it to join tables.",
+          "type": ["string", "number", "boolean"]
+        },
+        "parent": {
+          "description": "The number of the nearest row of this table around the row, or null. For rows that can lie inside each other.",
+          "type": ["string", "number", "boolean"]
+        },
+        "position": {
+          "description": "Like 'key', but counted from 0 within the parent element. Not for joins.",
+          "type": ["string", "number", "boolean"]
+        },
+        "in": {
+          "description": "With 'position': the path of the element to count in, instead of the parent element.",
+          "type": "string",
+          "pattern": "^/"
+        },
+        "info": {
+          "description": "Something about the row itself: the name of its element, the line it starts on, the byte offset of its start, or the number of the document in a session.",
+          "enum": ["element", "line", "byte", "document"]
+        },
+        "type": {
+          "description": "The type of the column, 'string' if left out. A timestamp needs a time zone in the document, a datetime must not have one.",
+          "enum": [
+            "string", "bool", "int8", "int16", "int32", "int64", "uint8", "uint16", "uint32",
+            "uint64", "float32", "float64", "date", "timestamp(s)", "timestamp(ms)",
+            "timestamp(us)", "timestamp(ns)", "datetime(s)", "datetime(ms)", "datetime(us)",
+            "datetime(ns)", "list<string>", "list<bool>", "list<int8>", "list<int16>",
+            "list<int32>", "list<int64>", "list<uint8>", "list<uint16>", "list<uint32>",
+            "list<uint64>", "list<float32>", "list<float64>", "list<date>", "list<timestamp(s)>",
+            "list<timestamp(ms)>", "list<timestamp(us)>", "list<timestamp(ns)>",
+            "list<datetime(s)>", "list<datetime(ms)>", "list<datetime(us)>", "list<datetime(ns)>"
+          ]
+        },
+        "nullable": {
+          "description": "Whether a missing value is null. Otherwise it is an error, unless there is a default.",
+          "type": "boolean"
+        },
+        "default": {
+          "description": "The value to use when there is none. Not scaled.",
+          "type": ["string", "number", "boolean"]
+        },
+        "whitespace": {"$ref": "#/definitions/whitespace"},
+        "text": {"$ref": "#/definitions/text"},
+        "on_repeat": {"$ref": "#/definitions/on_repeat"},
+        "on_invalid": {"$ref": "#/definitions/on_invalid"},
+        "null_values": {"$ref": "#/definitions/null_values"},
+        "scale": {
+          "description": "For float32 and float64: multiply by this. The offset is added after that.",
+          "type": "number"
+        },
+        "offset": {"description": "For float32 and float64: add this, after scaling.", "type": "number"}
+      }
+    },
+    "defaults": {
+      "description": "Settings for all columns of the file or table that do not have their own.",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "whitespace": {"$ref": "#/definitions/whitespace"},
+        "text": {"$ref": "#/definitions/text"},
+        "on_repeat": {"$ref": "#/definitions/on_repeat"},
+        "on_invalid": {"$ref": "#/definitions/on_invalid"},
+        "null_values": {"$ref": "#/definitions/null_values"}
+      }
+    },
+    "whitespace": {
+      "description": "trim: remove it at both ends (the default). keep: leave it. collapse: trim, and make one space of every run.",
+      "enum": ["trim", "keep", "collapse"]
+    },
+    "text": {
+      "description": "What to do with elements inside the text. plain: an error (the default). own: leave their text out. all: include it.",
+      "enum": ["plain", "own", "all"]
+    },
+    "on_repeat": {
+      "description": "A second value in the same row. error: the default. first or last: use that one.",
+      "enum": ["error", "first", "last"]
+    },
+    "on_invalid": {
+      "description": "A value that does not fit the type. error: the default. missing: as if it was not there.",
+      "enum": ["error", "missing"]
+    },
+    "null_values": {
+      "description": "Texts that count as a missing value, such as N/A.",
+      "type": "array",
+      "items": {"type": ["string", "number", "boolean", "null"]}
+    },
+    "options": {
+      "description": "How to read the document.",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "namespaces": {
+          "description": "Your prefixes, each with the URI of its namespace. A name without a prefix matches in any namespace.",
+          "type": "object",
+          "additionalProperties": {"type": "string", "minLength": 1}
+        },
+        "names": {
+          "description": "local: compare names without their prefix (the default). literal: compare them as written in the document, prefix included.",
+          "enum": ["local", "literal"]
+        },
+        "stop_after": {
+          "description": "Stop reading after the first element that one of these paths matches.",
+          "type": "array",
+          "items": {"$ref": "#/definitions/rowPath"}
+        },
+        "unmatched": {
+          "description": "Whether it is an error if a column finds nothing in the whole document. The default is ignore.",
+          "enum": ["ignore", "error"]
+        },
+        "truncated": {
+          "description": "A document that breaks off. error: the default. accept: keep the finished rows.",
+          "enum": ["error", "accept"]
+        },
+        "max_value_bytes": {
+          "description": "The largest size of a single value. No limit if left out.",
+          "type": "integer",
+          "minimum": 0
+        }
+      }
+    }
+  }
+}

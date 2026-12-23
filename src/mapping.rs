@@ -14,6 +14,8 @@
 mod check;
 mod path;
 mod problem;
+#[cfg(test)]
+pub(crate) mod schema;
 mod yaml;
 
 pub(crate) use check::closest;

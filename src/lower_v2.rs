@@ -387,6 +387,7 @@ pub(crate) mod tests {
     // --- Helpers ---
 
     fn parser(yaml: &str) -> Parser {
+        crate::mapping::schema::assert_agrees(yaml);
         let mapping = Mapping::from_yaml(yaml).unwrap_or_else(|refused| panic!("{refused:?}"));
         Parser::from_mapping(&mapping).unwrap()
     }
