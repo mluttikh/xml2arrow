@@ -37,6 +37,9 @@ pub use lint::Lint;
 mod columns;
 mod engine;
 mod lower_v1;
+// Nothing uses it outside the tests until it can be turned into a plan.
+#[cfg_attr(not(test), expect(dead_code))]
+mod mapping;
 mod plan;
 mod session;
 pub use session::{Session, SessionOptions};

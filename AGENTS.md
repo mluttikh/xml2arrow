@@ -200,6 +200,9 @@ cargo bench --bench parse_benchmark -- --baseline before 'parse_(tiny|small|wide
 - `src/plan.rs` — the compiled form of a config: path tree, tables, columns.
 - `src/lower_v1.rs` — the version 1 config rules, as a plan. **The only module
   that knows them.**
+- `src/mapping.rs`, `src/mapping/` — version 2 of the config format: reads a file
+  and checks it. **All version 2 validation lives here**, in `check.rs`. Not
+  connected to the parser yet.
 - `src/engine.rs` — follows a plan through a document; rows, index columns,
   batches. Performance critical.
 - `src/columns.rs` — value buffers, conversion, Arrow builders. Performance critical.
