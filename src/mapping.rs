@@ -16,6 +16,7 @@ mod path;
 mod problem;
 mod yaml;
 
+pub(crate) use check::closest;
 pub(crate) use path::{Name, Step, is_name};
 
 use path::Names;
