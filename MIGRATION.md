@@ -321,3 +321,30 @@ and the public API stay as they were, except in two corner cases:
 - **`RowIndexOverflow`** is raised only when a table counts past what its index
   column can hold. Before, a table with more than 4,294,967,296 rows in one parent
   could raise it even if no `levels` column used that count.
+
+## Changes since 0.21.0
+
+### Two attribute values in one row are an error
+
+They used to be joined: `1` and `2` gave `12`, also in a number column. Elements
+already had this check, and now attributes have it too. The parse fails with
+`ParseKind::DuplicateValue` if, within one row,
+
+- the element with the attribute is repeated, as in `<p id="1"/><p id="2"/>`, or
+- two attributes of an element have the same name apart from the prefix, as in
+  `<p id="1" x:id="2"/>`. To read one of them, set `strip_namespaces: false` and
+  write names in paths with their prefix.
+
+Data parsed from such documents by an earlier release holds the joined values.
+
+### An attribute of an element without rows does not reach the next one
+
+If a table reads an attribute of the element its `xml_path` names, the first row in
+that element gets the value. An element without rows used to pass its value on, so
+`<c id="1"/><c id="2"><r/></c>` gave the row `12`. It now gets `2`.
+
+### A namespace declaration is not an attribute
+
+`xmlns:id="..."` declares the prefix `id`. A path ending in `/@id` used to read it
+as an attribute, and joined it to a real `id`. With `strip_namespaces: false`, a
+path can still name `@xmlns:id` in full.

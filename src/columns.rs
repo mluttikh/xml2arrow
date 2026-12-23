@@ -173,7 +173,7 @@ impl Column {
         }
     }
 
-    fn clear_value(&mut self) {
+    pub fn clear_value(&mut self) {
         self.value.clear();
         self.has_value = false;
         self.present = false;
