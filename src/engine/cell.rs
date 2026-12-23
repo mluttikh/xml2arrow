@@ -43,6 +43,12 @@ struct Reading {
     after_attribute: bool,
     /// What to do with the text that comes in.
     intake: Intake,
+    /// Where the items of a list start in `value`.
+    items: Vec<usize>,
+    /// Where the value starts: 0, or for a list its last item.
+    start: usize,
+    /// Whether the open element has its item. An attribute of it comes first.
+    has_text_item: bool,
     /// Whitespace after the value so far. Only part of it if more follows.
     held_whitespace: Vec<u8>,
 }
@@ -121,7 +127,11 @@ impl Cell {
         if self.reading(at).element != 0 {
             return Err(Refusal::Repeat);
         }
-        self.begin(at, rules)?;
+        if rules.is_list {
+            self.reading(at).has_text_item = false;
+        } else {
+            self.begin(at, rules)?;
+        }
         let reading = self.reading(at);
         reading.element = depth;
         reading.after_attribute = false;
@@ -129,8 +139,13 @@ impl Cell {
     }
 
     #[inline(always)]
-    pub fn end_element(&mut self, at: At) {
-        self.reading(at).element = 0;
+    pub fn end_element(&mut self, at: At, rules: &CellRules) {
+        let reading = self.reading(at);
+        reading.element = 0;
+        // An empty element is an empty item, not a missing one.
+        if rules.is_list && !reading.has_text_item {
+            reading.begin_item();
+        }
     }
 
     /// A matching attribute begins, of an element at this depth.
@@ -145,6 +160,10 @@ impl Cell {
         let element = self.reading(at).element;
         if element != 0 && element != depth {
             return Err(Refusal::Repeat);
+        }
+        if rules.is_list {
+            self.reading(at).begin_item();
+            return Ok(());
         }
         self.begin(at, rules)?;
         self.reading(at).after_attribute = true;
@@ -208,7 +227,13 @@ impl Cell {
         literal: bool,
         rules: &CellRules,
     ) -> Result<(), Refusal> {
-        if self.reading(at).after_attribute {
+        if rules.is_list {
+            let reading = self.reading(at);
+            if !reading.has_text_item {
+                reading.begin_item();
+                reading.has_text_item = true;
+            }
+        } else if self.reading(at).after_attribute {
             // `path: [price, price/@value]`. Both in one row are a repeat, but
             // only if both are filled.
             let intake = self.intake(at, rules);
@@ -253,6 +278,15 @@ impl Cell {
             false => own,
         };
         (&reading.value, reading.too_large)
+    }
+
+    /// The items of a list, and whether one is too large.
+    pub fn items(&self, row: usize) -> (impl Iterator<Item = &[u8]>, bool) {
+        let own = &self.rows[row];
+        let ends = own.items.iter().skip(1).copied().chain([own.value.len()]);
+        let items = own.items.iter().zip(ends);
+        let items = items.map(|(&start, end)| &own.value[start..end]);
+        (items, own.too_large)
     }
 
     /// Whether the row has a matching element or attribute at all, with or
@@ -307,6 +341,17 @@ impl Reading {
         self.after_attribute = false;
         self.intake = Intake::Add;
         self.held_whitespace.clear();
+        self.items.clear();
+        self.start = 0;
+        self.has_text_item = false;
+    }
+
+    /// What comes in from now on is the next item of the list.
+    fn begin_item(&mut self) {
+        self.start = self.value.len();
+        self.items.push(self.start);
+        self.has_value = false;
+        self.held_whitespace.clear();
     }
 
     #[inline(always)]
@@ -327,7 +372,8 @@ impl Reading {
 
     /// Whether whitespace at this point is at the start of the value.
     fn is_at_start(&self) -> bool {
-        (self.value.is_empty() || self.intake != Intake::Add) && self.held_whitespace.is_empty()
+        (self.value.len() == self.start || self.intake != Intake::Add)
+            && self.held_whitespace.is_empty()
     }
 
     fn push_trimmed(&mut self, piece: &[u8], rules: &CellRules) -> Result<(), Refusal> {
@@ -386,7 +432,7 @@ impl Reading {
             // `<![CDATA[]]>`. The whitespace before it may still be the last.
             return Ok(());
         }
-        let length = self.value.len() + self.held_whitespace.len() + content.len();
+        let length = self.value.len() - self.start + self.held_whitespace.len() + content.len();
         // Refused, not cut short: a value that stops midway is corrupt data.
         if length > rules.max_value_bytes {
             self.too_large = true;

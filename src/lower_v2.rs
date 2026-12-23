@@ -9,8 +9,9 @@ use std::sync::Arc;
 
 use arrow::datatypes::{DataType, Field, Schema};
 
+use crate::columns::arrow_type;
 use crate::config::DType;
-use crate::mapping::{self, Mapping, Read, Scalar, Source, Step, Type, Whitespace};
+use crate::mapping::{self, Info, Mapping, Read, Scalar, Source, Step, Type, Whitespace};
 use crate::plan::{
     CellRules, ColumnPlan, CounterPlan, DefaultValue, MappedPlan, MappedTable, Missing, NumberPlan,
     Options, Plan, TablePlan, Take,
@@ -22,8 +23,6 @@ mod paths;
 /// Why a checked file has no plan.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Refused {
-    /// A part of the format that is not finished.
-    NotYet(&'static str),
     /// So many `**` that the paths together can be in too many states.
     TooLarge,
     /// A path that can never find anything, because what it leads to lies in
@@ -38,7 +37,6 @@ pub(crate) enum Refused {
 impl fmt::Display for Refused {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::NotYet(what) => write!(f, "{what} cannot be used yet"),
             Self::TooLarge => f.write_str(
                 "the paths can be combined in too many ways, because of '**' followed by '*', or \
                  conditions on many different attributes; use names instead where possible",
@@ -73,7 +71,7 @@ pub(crate) fn lower(mapping: &Mapping) -> Result<Plan, Refused> {
     for (index, table) in mapping.tables.iter().enumerate() {
         lowering.paths.add_table(table.rows.len());
         for (kind, rows) in table.rows.iter().enumerate() {
-            let spot = lowering.paths.follow(DOCUMENT, &rows.steps)?;
+            let spot = lowering.paths.follow(DOCUMENT, &rows.steps);
             lowering.paths.marks(spot).rows.push((index, kind));
         }
 
@@ -83,32 +81,40 @@ pub(crate) fn lower(mapping: &Mapping) -> Result<Plan, Refused> {
         let mut made = Vec::with_capacity(table.columns.len());
         let mut fields = Vec::with_capacity(table.columns.len());
         for column in &table.columns {
-            let mut number = |counter, is_parent, data_type| {
-                numbers.push(NumberPlan { counter, is_parent });
-                (false, Field::new(&column.name, data_type, is_parent))
+            let mut number = |number, data_type| {
+                numbers.push(number);
+                let nullable = matches!(number, NumberPlan::Parent(_));
+                (false, Field::new(&column.name, data_type, nullable))
             };
             let (is_value, field) = match &column.source {
                 Source::Key(of) => {
-                    let counter = lowering.counter(mapping, *of, None)?;
-                    number(counter, false, DataType::UInt64)
+                    let counter = lowering.counter(mapping, *of, None);
+                    number(NumberPlan::Key(counter), DataType::UInt64)
                 }
                 Source::Parent(of) => {
-                    let counter = lowering.counter(mapping, *of, None)?;
-                    number(counter, true, DataType::UInt64)
+                    let counter = lowering.counter(mapping, *of, None);
+                    number(NumberPlan::Parent(counter), DataType::UInt64)
                 }
                 Source::Position { table: of, within } => {
-                    let counter = lowering.counter(mapping, *of, Some(within))?;
-                    number(counter, false, DataType::UInt32)
+                    let counter = lowering.counter(mapping, *of, Some(within));
+                    number(NumberPlan::Position(counter), DataType::UInt32)
+                }
+                Source::Info(info) => {
+                    let data_type = match info {
+                        Info::Element => DataType::Utf8,
+                        Info::Line | Info::Byte => DataType::UInt64,
+                        Info::Document => DataType::UInt32,
+                    };
+                    number(NumberPlan::Info(*info), data_type)
                 }
                 Source::Read(read) => {
-                    let scopes = lowering.places(table, index, columns.len(), read)?;
-                    let plan = column_plan(&column.name, index, read)?;
+                    let scopes = lowering.places(table, index, columns.len(), read);
+                    let plan = column_plan(&column.name, index, read);
                     let field = plan.field.as_ref().clone();
                     rules.push(cell_rules(read, &plan, scopes, max_value_bytes));
                     columns.push(plan);
                     (true, field)
                 }
-                Source::Info(_) => return Err(Refused::NotYet("info")),
             };
             made.push(is_value);
             fields.push(Arc::new(field));
@@ -120,8 +126,10 @@ pub(crate) fn lower(mapping: &Mapping) -> Result<Plan, Refused> {
             *next += 1;
             *next - 1
         });
+        let says_start = |number: &NumberPlan| matches!(number, NumberPlan::Info(info) if *info != Info::Document);
         mapped_tables.push(MappedTable {
             order: order.collect(),
+            keeps_start: numbers.iter().any(says_start),
             numbers,
         });
         let paths: Vec<&str> = table.rows.iter().map(|rows| rows.path.as_str()).collect();
@@ -135,7 +143,7 @@ pub(crate) fn lower(mapping: &Mapping) -> Result<Plan, Refused> {
         });
     }
     for steps in &options.stop_after {
-        let spot = lowering.paths.follow(DOCUMENT, steps)?;
+        let spot = lowering.paths.follow(DOCUMENT, steps);
         lowering.paths.marks(spot).stops = true;
     }
 
@@ -154,6 +162,10 @@ pub(crate) fn lower(mapping: &Mapping) -> Result<Plan, Refused> {
             path: lost.path,
         });
     }
+    let says_position =
+        |number: &NumberPlan| matches!(number, NumberPlan::Info(Info::Line | Info::Byte));
+    let mut numbers = mapped_tables.iter().flat_map(|table| &table.numbers);
+    let tracks_position = numbers.any(says_position);
     Ok(Plan {
         tables,
         columns,
@@ -175,6 +187,8 @@ pub(crate) fn lower(mapping: &Mapping) -> Result<Plan, Refused> {
             counters: counters.into_iter().map(|(_, plan)| plan).collect(),
             choices: compiled.choices,
             tables: mapped_tables,
+            namespaces: compiled.namespaces,
+            tracks_position,
         })),
     })
 }
@@ -200,32 +214,27 @@ struct Written {
 impl Lowering {
     /// The counter for the rows of a table. Columns that count the same share
     /// one.
-    fn counter(
-        &mut self,
-        mapping: &Mapping,
-        table: usize,
-        within: Option<&Vec<Step>>,
-    ) -> Result<usize, Refused> {
+    fn counter(&mut self, mapping: &Mapping, table: usize, within: Option<&Vec<Step>>) -> usize {
         let counted = (table, within.cloned());
         if let Some(known) = self
             .counters
             .iter()
             .position(|(known, _)| *known == counted)
         {
-            return Ok(known);
+            return known;
         }
         let counter = self.counters.len();
         for rows in &mapping.tables[table].rows {
-            let spot = self.paths.follow(DOCUMENT, &rows.steps)?;
+            let spot = self.paths.follow(DOCUMENT, &rows.steps);
             push_new(&mut self.paths.marks(spot).counts, counter);
         }
         if let Some(within) = within {
-            let spot = self.paths.follow(DOCUMENT, within)?;
+            let spot = self.paths.follow(DOCUMENT, within);
             self.paths.marks(spot).restarts.push(counter);
         }
         let is_key = within.is_none();
         self.counters.push((counted, CounterPlan { table, is_key }));
-        Ok(counter)
+        counter
     }
 
     /// Enters the places a column reads, and returns `CellRules::scopes`.
@@ -235,7 +244,7 @@ impl Lowering {
         index: usize,
         column: usize,
         read: &Read,
-    ) -> Result<Vec<usize>, Refused> {
+    ) -> Vec<usize> {
         let mut spots = Vec::with_capacity(read.places.len());
         let mut scopes: Vec<Spot> = Vec::new();
         let mut depths = Vec::new();
@@ -246,11 +255,11 @@ impl Lowering {
                     let kind = place.row.unwrap_or_default();
                     let steps = &place.steps[table.rows[kind].steps.len()..];
                     let row = self.paths.row(index, kind);
-                    let element = self.paths.follow(row, steps)?;
+                    let element = self.paths.follow(row, steps);
                     (element, Take::in_row(column, index))
                 }
                 Some(shared) => {
-                    let spot = self.paths.follow(DOCUMENT, &place.steps[..shared])?;
+                    let spot = self.paths.follow(DOCUMENT, &place.steps[..shared]);
                     let known = scopes.iter().position(|scope| *scope == spot);
                     let scope = known.unwrap_or_else(|| {
                         scopes.push(spot);
@@ -259,12 +268,12 @@ impl Lowering {
                         forgets.push((column, scopes.len() - 1));
                         scopes.len() - 1
                     });
-                    let element = self.paths.follow(DOCUMENT, &place.steps)?;
+                    let element = self.paths.follow(DOCUMENT, &place.steps);
                     (element, Take::outside(column, scope))
                 }
             };
             let (spot, text) = match &place.attribute {
-                Some(name) => (self.paths.attribute(element, name)?, None),
+                Some(name) => (self.paths.attribute(element, name), None),
                 None => (element, Some(read.text)),
             };
             spots.push(spot);
@@ -281,7 +290,7 @@ impl Lowering {
                 spots: places.iter().map(|&place| spots[place]).collect(),
             });
         }
-        Ok(depths)
+        depths
     }
 }
 
@@ -291,27 +300,22 @@ fn push_new<T: PartialEq>(list: &mut Vec<T>, item: T) {
     }
 }
 
-fn column_plan(name: &str, table: usize, read: &Read) -> Result<ColumnPlan, Refused> {
-    let Type::One(Scalar::Plain(data_type)) = read.data_type else {
-        return Err(Refused::NotYet(match read.data_type {
-            Type::List(_) => "lists",
-            Type::One(_) => "dates and times",
-        }));
-    };
+fn column_plan(name: &str, table: usize, read: &Read) -> ColumnPlan {
     let nullable = read.missing == mapping::Missing::Null;
     let mut places: Vec<String> = Vec::new();
     for place in &read.places {
         push_new(&mut places, place.to_string());
     }
-    Ok(ColumnPlan {
-        field: Arc::new(Field::new(name, data_type.as_arrow_type(), nullable)),
+    let data_type = read.data_type;
+    ColumnPlan {
+        field: Arc::new(Field::new(name, arrow_type(data_type), nullable)),
         path: places.join(", "),
         table,
         data_type,
         nullable,
         scale: read.scale,
         offset: read.offset,
-    })
+    }
 }
 
 fn cell_rules(
@@ -320,10 +324,12 @@ fn cell_rules(
     scopes: Vec<usize>,
     max_value_bytes: usize,
 ) -> CellRules {
-    let is_text = plan.data_type == DType::Utf8;
+    let (Type::One(scalar) | Type::List(scalar)) = plan.data_type;
+    let is_text = scalar == Scalar::Plain(DType::Utf8);
     CellRules {
         scopes,
         is_text,
+        is_list: matches!(plan.data_type, Type::List(_)),
         // Around a number or boolean whitespace never matters, except that
         // `null_values` are compared with what is left. Trimmed, a blank
         // element is an empty one, and may be followed by one with a value.
@@ -364,6 +370,7 @@ mod tests {
     use super::*;
     use crate::{BatchOptions, Error, Parser, SessionOptions};
     use arrow::array::RecordBatch;
+    use arrow::datatypes::TimeUnit;
     use arrow::util::display::{ArrayFormatter, FormatOptions};
     use indexmap::IndexMap;
     use rstest::rstest;
@@ -466,7 +473,6 @@ mod tests {
 
     #[test]
     fn the_example_of_the_format_gives_its_tables() {
-        // Without `time`, whose type comes later.
         let yaml = r#"
 version: 2-preview
 tables:
@@ -480,7 +486,7 @@ tables:
     rows: /report/station/readings/reading
     columns:
       station_id: {key: stations}
-      time:       "@time"
+      time:       {path: "@time", type: timestamp(ms)}
       value:      {path: value, type: float64, nullable: true}
       unit:       ../@unit
 "#;
@@ -489,20 +495,21 @@ tables:
   <station id="S1">
     <name>North</name>
     <readings unit="hPa">
-      <reading time="08:00"><value>1.5</value></reading>
-      <reading time="09:00"/>
+      <reading time="2026-01-01T08:00:00Z"><value>1.5</value></reading>
+      <reading time="2026-01-01T09:00:00Z"/>
     </readings>
   </station>
   <station id="S2">
     <readings unit="K">
-      <reading time="08:00"><value>3.0</value></reading>
+      <reading time="2026-01-01T08:00:00Z"><value>3.0</value></reading>
     </readings>
   </station>
 </report>"#;
         let tables = parse(yaml, xml).unwrap();
         assert_eq!(show(&tables["stations"]), "0|S1|North;1|S2|~");
-        let expected = "0|08:00|1.5|hPa;0|09:00|~|hPa;1|08:00|3.0|K";
+        let expected = "0|2026-01-01T08:00:00Z|1.5|hPa;0|2026-01-01T09:00:00Z|~|hPa;1|2026-01-01T08:00:00Z|3.0|K";
         assert_eq!(show(&tables["readings"]), expected);
+        let time = DataType::Timestamp(TimeUnit::Millisecond, Some("+00:00".into()));
         let schema = tables["readings"].schema();
         let types = schema
             .fields()
@@ -512,7 +519,7 @@ tables:
             types.collect::<Vec<_>>(),
             [
                 (&DataType::UInt64, false),
-                (&DataType::Utf8, false),
+                (&time, false),
                 (&DataType::Float64, true),
                 (&DataType::Utf8, false),
             ]
@@ -1328,17 +1335,303 @@ tables:
         assert_eq!(lower(&mapping).err(), Some(Refused::TooLarge));
     }
 
+    // --- Dates and times ---
+
     #[rstest]
-    #[case("/r/a", "v: '@xml:lang'", "namespaces")]
-    #[case("/r/a", "v: {path: v, type: date}", "dates and times")]
-    #[case("/r/a", "v: {path: v, type: list<int8>}", "lists")]
-    #[case("/r/a", "v: {info: line}", "info")]
-    fn some_of_the_format_has_no_plan_yet(
+    #[case("date", " 2026-01-31 ", "2026-01-31")]
+    #[case(
+        "timestamp(ms)",
+        "2026-01-31T08:00:00.5+02:00",
+        "2026-01-31T06:00:00.500Z"
+    )]
+    #[case("timestamp(s)", "2026-01-31T08:00:00Z", "2026-01-31T08:00:00Z")]
+    #[case(
+        "datetime(us)",
+        "2026-01-31T08:00:00.000001",
+        "2026-01-31T08:00:00.000001"
+    )]
+    #[case(
+        "datetime(ns)",
+        "1969-12-31T23:59:59.999999999",
+        "1969-12-31T23:59:59.999999999"
+    )]
+    #[case(
+        "timestamp(ms)",
+        "2026-01-31T08:00:00",
+        "error: Failed to parse value '2026-01-31T08:00:00' as timestamp(ms) for column 'v' at \
+         /r/a/v: it has no time zone; use datetime(ms) if that is intended"
+    )]
+    #[case(
+        "date",
+        "31-01-2026",
+        "error: Failed to parse value '31-01-2026' as date for column 'v' at /r/a/v: expected a \
+         date such as 2026-01-31"
+    )]
+    #[case(
+        "date",
+        "",
+        "error: Missing value for non-nullable field 'v' at path /r/a/v"
+    )]
+    fn dates_and_times_are_read(#[case] kind: &str, #[case] text: &str, #[case] expected: &str) {
+        let yaml = table("/r/a", &format!("v: {{path: v, type: {kind}}}"));
+        let xml = format!("<r><a><v>{text}</v></a></r>");
+        assert_eq!(outcome(&yaml, &xml), expected);
+    }
+
+    #[test]
+    fn dates_and_times_have_the_types_of_arrow_and_can_be_missing() {
+        let yaml = table(
+            "/r/a",
+            "d: {path: d, type: date, nullable: true}, \
+             t: {path: t, type: timestamp(ns), default: '2000-01-01T00:00:00Z'}, \
+             l: {path: l, type: datetime(s), nullable: true, on_invalid: missing}",
+        );
+        let xml = "<r><a/><a><d>2026-01-31</d><t>2026-01-31T00:00:00Z</t><l>noon</l></a></r>";
+        let tables = parse(&yaml, xml).unwrap();
+        let expected = "~|2000-01-01T00:00:00Z|~;2026-01-31|2026-01-31T00:00:00Z|~";
+        assert_eq!(show(&tables["t"]), expected);
+        let schema = tables["t"].schema();
+        let types: Vec<_> = schema.fields().iter().map(|f| f.data_type()).collect();
+        let utc = DataType::Timestamp(TimeUnit::Nanosecond, Some("+00:00".into()));
+        let local = DataType::Timestamp(TimeUnit::Second, None);
+        assert_eq!(types, [&DataType::Date32, &utc, &local]);
+        // A default that is no date is found when the file loads.
+        let yaml = table("/r/a", "v: {path: v, type: date, default: '2026-02-30'}");
+        assert!(Mapping::from_yaml(&yaml).is_err());
+    }
+
+    // --- Lists ---
+
+    #[rstest]
+    #[case("path: v, type: list<int8>", "<v>1</v><x/><v> 2 </v>", "[1, 2]")]
+    #[case("path: v, type: list<int8>", "", "[]")]
+    // An empty element is an item too, which only a string can be.
+    #[case(
+        "path: v, type: list<string>",
+        "<v>a </v><v/><v> </v><v> b</v>",
+        "[a, , , b]"
+    )]
+    #[case("path: v/@i, type: list<string>", "<v i=''/><v/><v i='1'/>", "[, 1]")]
+    #[case(
+        "path: v, type: list<int8>",
+        "<v>1</v><v/>",
+        "error: Missing value for non-nullable field 'v' at path /r/a/v"
+    )]
+    #[case(
+        "path: v, type: list<int8>",
+        "<v>1</v><v>x</v>",
+        "error: Failed to parse value 'x' as i8 for field 'v' at path /r/a/v: invalid digit found \
+         in string"
+    )]
+    // In the order of the document, whatever path they came by.
+    #[case(
+        "path: [w, v, v/@i], type: list<string>",
+        "<v i='1'>2</v><w>3</w><v>4</v><v i='5'/>",
+        "[1, 2, 3, 4, 5, ]"
+    )]
+    #[case(
+        "path: v, type: list<string>, text: all, whitespace: collapse",
+        "<v> a<b> b </b> c </v><v><b>d</b></v>",
+        "[a b c, d]"
+    )]
+    #[case("path: v, type: list<date>", "<v>2026-01-31</v>", "[2026-01-31]")]
+    fn a_list_takes_every_match(#[case] column: &str, #[case] row: &str, #[case] expected: &str) {
+        let yaml = table("/r/a", &format!("v: {{{column}}}"));
+        assert_eq!(outcome(&yaml, &format!("<r><a>{row}</a></r>")), expected);
+    }
+
+    #[test]
+    fn lists_belong_to_the_innermost_row() {
+        let yaml = table(
+            "/r/**/a",
+            "v: {path: v, type: list<string>}, n: {path: v/@n, type: list<uint64>}",
+        );
+        let xml = "<r><a><v n='1'>1</v><a><v n='2'>2</v><v n='3'>3</v></a><v>4</v></a><a/></r>";
+        assert_eq!(outcome(&yaml, xml), "[2, 3]|[2, 3];[1, 4]|[1];[]|[]");
+        let schema = parse(&yaml, xml).unwrap()["t"].schema();
+        let item = Arc::new(Field::new("item", DataType::Utf8, false));
+        assert_eq!(schema.field(0).data_type(), &DataType::List(item));
+        assert!(!schema.field(0).is_nullable());
+    }
+
+    #[test]
+    fn the_limit_on_a_value_is_for_each_item() {
+        let yaml = table("/r/a", "v: {path: v, type: list<string>}");
+        let yaml = format!("{yaml}\noptions: {{max_value_bytes: 3}}");
+        assert_eq!(
+            outcome(&yaml, "<r><a><v>abc</v><v>def</v></a></r>"),
+            "[abc, def]"
+        );
+        let refused = outcome(&yaml, "<r><a><v>a</v><v>abcd</v></a></r>");
+        assert!(refused.contains("maximum of 3 bytes"), "{refused}");
+    }
+
+    #[test]
+    fn a_blank_item_is_missing_however_long_it_is() {
+        let yaml = table("/r/a", "v: {path: v, type: list<int8>}");
+        let yaml = format!("{yaml}\noptions: {{max_value_bytes: 3}}");
+        let xml = "<r><a><v>1</v><v><![CDATA[     ]]></v></a></r>";
+        let refused = outcome(&yaml, xml);
+        assert!(refused.contains("Missing value"), "{refused}");
+    }
+
+    // --- Where a row is ---
+
+    #[test]
+    fn info_says_where_a_row_starts_and_what_it_is_called() {
+        let yaml = table(
+            "['/r/*', /]",
+            "e: {info: line}, b: {info: byte}, d: {info: document}",
+        );
+        let xml = "\u{feff}<?xml version='1.0'\n?>\n<!DOCTYPE\n r>\n<r\n>\r\n <a\n/><b></b\n>&#10;<c>\n\n</c\n\n><!--\n--><d/></r>";
+        let at = |tag: &str| xml.find(tag).unwrap();
+        let expected = format!(
+            "7|{}|0;8|{}|0;9|{}|0;14|{}|0;1|0|0",
+            at("<a"),
+            at("<b"),
+            at("<c"),
+            at("<d")
+        );
+        assert_eq!(outcome(&yaml, xml), expected);
+
+        // The byte order mark is not part of the first tag.
+        let yaml = table("/r", "b: {info: byte}");
+        for (xml, byte) in [("\u{feff}<r/>", "3"), ("<r/>", "0"), ("\n<r/>", "1")] {
+            assert_eq!(outcome(&yaml, xml), byte);
+        }
+
+        let yaml = table("[/r/x, '/r/*/y']", "e: {info: element}, i: '@i'");
+        let xml = "<r xmlns:m='u'><m:x i='1'/><x i='2'><q/></x><z><y i='3'/></z></r>";
+        assert_eq!(outcome(&yaml, xml), "x|1;x|2;y|3");
+        let yaml = format!("{yaml}\noptions: {{names: literal}}");
+        assert_eq!(outcome(&yaml.replace("/r/x", "'/r/m:x'"), xml), "m:x|1;y|3");
+    }
+
+    #[test]
+    fn info_in_a_session_starts_again_and_numbers_the_documents() {
+        let yaml = table(
+            "/r/a",
+            "d: {info: document}, l: {info: line}, b: {info: byte}, e: {info: element}, \
+             v: {path: v, type: list<int8>}, t: {path: t, type: date, nullable: true}",
+        );
+        let mut session = parser(&yaml).session(SessionOptions::default()).unwrap();
+        let good = b"<r>\n<a><v>1</v><v>2</v><t>2026-01-31</t></a><a/></r>";
+        session.parse_slice(good).unwrap();
+        for bad in [
+            "\n\n<r><a><v>3</v></a><a><v>x</v></a></r>",
+            "<r><a><v>4</v></a><a>",
+        ] {
+            session.parse_slice(bad.as_bytes()).unwrap_err();
+        }
+        session.parse_slice(good).unwrap();
+        let rows =
+            |document: &str| format!("{document}|2|4|a|[1, 2]|2026-01-31;{document}|2|44|a|[]|~");
+        let taken = show(&session.take().unwrap()["t"]);
+        let second = taken.rsplit(';').next().unwrap().split('|').next().unwrap();
+        assert_eq!(taken, format!("{};{}", rows("0"), rows(second)));
+        // The session counts failed documents too, as in its own column.
+        assert_eq!(second, "3");
+        session.parse_slice(good).unwrap();
+        assert_eq!(show(&session.finish().unwrap()["t"]), rows("4"));
+    }
+
+    // --- Namespaces ---
+
+    /// One table `t`, with the prefixes `m` and `n`.
+    fn with_namespaces(rows: &str, columns: &str) -> String {
+        let yaml = table(rows, columns);
+        format!("{yaml}\noptions: {{namespaces: {{m: 'http://m', n: 'http://n'}}}}")
+    }
+
+    #[rstest]
+    // The URI counts, not the prefix.
+    #[case(
+        "'/r/m:a'",
+        "v: '@i'",
+        "<r xmlns:x='http://m' xmlns:m='http://other'><x:a i='1'/><m:a i='2'/><a i='3'/></r>",
+        "1"
+    )]
+    // Declared on the element itself, by default, taken back, and at another depth.
+    #[case(
+        "'/r/**/m:a'",
+        "v: '@i'",
+        "<r><a xmlns='http://m' i='1'/><b xmlns='http://m'><a i='2'/><c xmlns=''><a i='3'/></c>\
+         <a i='4'/></b><a i='5'/></r>",
+        "1;2;4"
+    )]
+    // Without a prefix in the path, any namespace will do.
+    #[case(
+        "/r/a",
+        "v: '@i'",
+        "<r xmlns:x='http://n'><x:a i='1'/><a i='2'/></r>",
+        "1;2"
+    )]
+    // Two names that only differ in their namespace.
+    #[case(
+        "/r",
+        "a: 'm:v', b: 'n:v'",
+        "<r xmlns:p='http://m' xmlns:q='http://n'><q:v>2</q:v><p:v>1</p:v></r>",
+        "1|2"
+    )]
+    // Attributes. `xmlns` is not for them.
+    #[case(
+        "/r/a",
+        "a: '@m:i', b: {path: '@n:i', default: none}",
+        "<r xmlns='http://n' xmlns:p='http://m'><a i='0' p:i='1'/></r>",
+        "1|none"
+    )]
+    #[case("/r", "v: '@xml:lang'", "<r xml:lang='nl' lang='en'/>", "nl")]
+    // In a condition, and together with one.
+    #[case(
+        "/r",
+        "a: \"m:v[@k='1']\", b: \"v[@m:k='1']/@i\"",
+        "<r xmlns:p='http://m'><p:v k='1' i='0'>a</p:v><v k='1' p:k='1' i='b'/><v k='1' i='c'/></r>",
+        "a|b"
+    )]
+    // Without a prefix in the condition, the attribute without one goes first.
+    #[case(
+        "/r",
+        "v: \"v[@k='1']/@i\"",
+        "<r xmlns:p='http://m'><v p:k='1' k='2' i='a'/><v p:k='2' k='1' i='b'/></r>",
+        "b"
+    )]
+    #[case(
+        "/r",
+        "v: \"v[@k='1']/@i\"",
+        "<r xmlns:p='http://m'><v p:k='1' i='a'/></r>",
+        "a"
+    )]
+    // A reference in a URI.
+    #[case(
+        "'/r/m:a'",
+        "v: '@i'",
+        "<r xmlns:x='http&#58;//m'><x:a i='1'/></r>",
+        "1"
+    )]
+    // Declarations go on after an element that is not configured.
+    #[case(
+        "'/r/m:a'",
+        "v: '@i'",
+        "<r xmlns:x='http://m'><z xmlns:x='http://n'><y xmlns:x='u'/></z><x:a i='1'/></r>",
+        "1"
+    )]
+    fn a_prefix_is_a_namespace(
         #[case] rows: &str,
         #[case] columns: &str,
-        #[case] what: &'static str,
+        #[case] xml: &str,
+        #[case] expected: &str,
     ) {
-        let mapping = Mapping::from_yaml(&table(rows, columns)).unwrap();
-        assert_eq!(lower(&mapping).err(), Some(Refused::NotYet(what)));
+        assert_eq!(outcome(&with_namespaces(rows, columns), xml), expected);
+    }
+
+    #[test]
+    fn a_failed_document_leaves_no_namespaces() {
+        let yaml = with_namespaces("'/r/m:a'", "v: '@i'");
+        let mut session = parser(&yaml).session(SessionOptions::default()).unwrap();
+        session
+            .parse_slice(b"<r xmlns:x='http://m'><x:a i='1'>")
+            .unwrap_err();
+        session.parse_slice(b"<r><x:a i='2'/></r>").unwrap();
+        assert_eq!(session.finish().unwrap()["t"].num_rows(), 0);
     }
 }

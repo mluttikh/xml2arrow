@@ -130,8 +130,7 @@ pub(crate) struct Place {
 pub(crate) enum Missing {
     Error,
     Null,
-    /// As written. It was tried as a value of the column's type, except for
-    /// dates and times, which have no conversion yet.
+    /// As written. It was tried as a value of the column's type.
     Default(String),
 }
 
