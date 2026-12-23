@@ -63,6 +63,10 @@ pub struct ParserOptions {
     /// Because field values accumulate by appending, a duplicated attribute's
     /// values are concatenated rather than reported as an error. Only disable
     /// when the input is trusted to be well-formed.
+    ///
+    /// This is about the very same attribute, written twice on one element. If
+    /// a field gets two values in one row in another way, from a repeated
+    /// element or from `id` and `x:id`, that is an error with either setting.
     #[serde(default = "default_true")]
     pub validate_attributes: bool,
     /// Whether to strip XML namespace prefixes from element and attribute

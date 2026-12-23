@@ -341,8 +341,8 @@ pub enum ParseKind {
     /// The unresolved reference (without `&`/`;`) travels in
     /// `ParseError::value`.
     UnresolvedEntity,
-    /// A field's element reappeared within a single row after a value was
-    /// already captured. Scalar columns can hold one value per row; silently
+    /// A field's element or attribute reappeared within a single row after a
+    /// value was already captured. Scalar columns can hold one value per row; silently
     /// concatenating the raw bytes (the historical behavior) fabricated
     /// values that never appeared in the document. The already-captured
     /// value travels in `ParseError::value`.
@@ -501,7 +501,13 @@ impl fmt::Display for Error {
                     ),
                     ParseKind::DuplicateValue => write!(
                         f,
-                        "Duplicate value for field '{field}' at path {path}: element appeared more than once in a single row (value already captured: '{value}')"
+                        "Duplicate value for field '{field}' at path {path}: {} appeared more than once in a single row (value already captured: '{value}')",
+                        // An attribute is the last step of its path.
+                        if path.contains("/@") {
+                            "attribute"
+                        } else {
+                            "element"
+                        }
                     ),
                 }?;
                 write_location(f, location)

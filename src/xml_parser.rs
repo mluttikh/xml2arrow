@@ -25,6 +25,7 @@ use crate::errors::Error;
 use crate::errors::Result;
 use crate::lint::Lint;
 use crate::lower_v1;
+use crate::plan::NodeId;
 use crate::plan::Plan;
 
 /// A reusable, pre-compiled parser for a single [`Config`].
@@ -707,13 +708,39 @@ fn handle_general_ref(e: BytesRef<'_>, engine: &mut Engine) -> Result<()> {
     Ok(())
 }
 
+/// A second value for an attribute's path within one row. As for elements, that
+/// is an error: an attribute on a repeated element, or `id` and `x:id` together.
+///
+/// The one exception is the very same attribute twice on an element. That is
+/// malformed, and quick-xml's check reports it. A user who turned the check off
+/// gets the values joined, as the option documents.
+#[cold]
+#[inline(never)]
+fn repeated_attribute(
+    e: &BytesStart<'_>,
+    position: usize,
+    engine: &mut Engine,
+    (id, value, column): (NodeId, &[u8], usize),
+) -> Result<()> {
+    let mut attributes = e.attributes();
+    let mut keys = attributes.with_checks(false).flatten().map(|a| a.key);
+    let key = keys.nth(position);
+    let mut attributes = e.attributes();
+    let earlier = attributes.with_checks(false).take(position);
+    if !earlier.flatten().any(|a| Some(a.key) == key) {
+        return Err(engine.duplicate_value(column));
+    }
+    engine.join_attribute_value(id, value);
+    Ok(())
+}
+
 #[inline(never)]
 fn parse_attributes(e: &BytesStart<'_>, decoder: Decoder, engine: &mut Engine) -> Result<()> {
     let mut attributes = e.attributes();
     // quick-xml's check for duplicates allocates for every element.
     attributes.with_checks(engine.options().check_attributes);
     let strip_namespaces = engine.options().strip_namespaces;
-    for attribute in attributes {
+    for (position, attribute) in attributes.enumerate() {
         let attribute = attribute.map_err(Error::from_attribute)?;
         let name = if strip_namespaces {
             attribute.key.local_name().into_inner()
@@ -723,22 +750,31 @@ fn parse_attributes(e: &BytesStart<'_>, decoder: Decoder, engine: &mut Engine) -
         let Some(id) = engine.attribute(name) else {
             continue;
         };
+        // `xmlns:id="..."` declares a prefix. It is not an attribute called `id`.
+        let key = attribute.key.into_inner();
+        if name.len() != key.len() && key.starts_with(b"xmlns:") {
+            continue;
+        }
         // Most values can be taken as they are. Only references and the three
         // characters that XML turns into spaces need the slow path
         // (https://www.w3.org/TR/xml/#AVNormalize). The spec has this rule for
         // attributes only; element text stays as written.
         let raw = attribute.value.as_ref();
-        if raw
+        let normalized;
+        let value = if raw
             .iter()
             .any(|b| matches!(b, b'&' | b'\t' | b'\r' | b'\n'))
         {
             // `Implicit1_0` is normalization without the extras of XML 1.1.
-            let value = attribute
+            normalized = attribute
                 .decoded_and_normalized_value(XmlVersion::Implicit1_0, decoder)
                 .map_err(Error::from_reader)?;
-            engine.attribute_value(id, value.as_bytes());
+            normalized.as_bytes()
         } else {
-            engine.attribute_value(id, raw);
+            raw
+        };
+        if let Some(column) = engine.attribute_value(id, value) {
+            repeated_attribute(e, position, engine, (id, value, column))?;
         }
     }
     Ok(())
@@ -1823,6 +1859,109 @@ mod tests {
         assert_eq!(batch.num_rows(), 1);
         // Both attribute values are concatenated rather than rejected.
         assert_array_values!(batch, "name", vec!["ab"], StringArray);
+    }
+
+    const ID_OF_P: &str = r#"
+        tables:
+            - name: t
+              xml_path: /d
+              levels: []
+              fields:
+                - {name: id, xml_path: /d/r/p/@id, data_type: Int32, nullable: true}
+    "#;
+
+    /// With both settings of `validate_attributes`, because only the very same
+    /// attribute written twice is what that option is about.
+    #[rstest]
+    #[case::on_a_repeated_element(r#"<p id="1"/><p id="2"/>"#)]
+    #[case::again_but_empty(r#"<p id="1"/><p id=""/>"#)]
+    #[case::with_another_prefix(r#"<p id="1" x:id="2"/>"#)]
+    #[case::with_two_prefixes(r#"<p y:id="1" x:id="2"/>"#)]
+    #[case::written_twice_on_the_second_element(r#"<p id="1"/><p id="2" x:id="3"/>"#)]
+    fn a_second_attribute_value_in_a_row_is_an_error(
+        #[case] row: &str,
+        #[values(true, false)] validate_attributes: bool,
+    ) {
+        let xml = format!(r#"<d xmlns:x="u" xmlns:y="w"><r>{row}</r></d>"#);
+        let mut config = Config::from_yaml_str(ID_OF_P).unwrap();
+        config.parser_options.validate_attributes = validate_attributes;
+        let error = parse_document(xml.as_bytes(), &config).unwrap_err();
+        let Error::ParseError { value, kind, .. } = &error else {
+            panic!("expected a ParseError, got {error:?}");
+        };
+        assert!(matches!(kind, ParseKind::DuplicateValue));
+        assert_eq!(value, "1");
+        assert!(
+            error.to_string().starts_with(
+                "Duplicate value for field 'id' at path /d/r/p/@id: attribute appeared more than \
+                 once in a single row (value already captured: '1')"
+            ),
+            "{error}"
+        );
+    }
+
+    #[rstest]
+    #[case::the_second_element_has_none(r#"<p id="2"/><p/>"#)]
+    #[case::the_first_is_empty(r#"<p id=""/><p id="2"/>"#)]
+    #[case::one_per_row(r#"<p id="2"/></r><r><p id="2"/>"#)]
+    #[case::a_prefix_declared_with_the_name(r#"<p id="2" xmlns:id="u"/>"#)]
+    #[case::the_same_but_declared_first(r#"<p xmlns:id="u" id="2"/>"#)]
+    fn a_single_attribute_value_in_a_row_is_read(#[case] row: &str) {
+        let xml = format!("<d><r>{row}</r></d>");
+        let batches = parse(&xml, ID_OF_P);
+        let ids = batches["t"].column(0);
+        let ids = ids.as_any().downcast_ref::<Int32Array>().unwrap();
+        assert_eq!(ids.null_count(), 0);
+        assert!(!ids.is_empty() && ids.values().iter().all(|&id| id == 2));
+    }
+
+    #[test]
+    fn an_attribute_of_a_scope_without_rows_does_not_reach_the_next_scope() {
+        // The ids of the first two used to end up in the row of the third.
+        let config = r#"
+            tables:
+                - name: t
+                  xml_path: /d/c
+                  levels: []
+                  fields:
+                    - {name: id, xml_path: /d/c/@id, data_type: Int32, nullable: true}
+                    - {name: v, xml_path: /d/c/r/v, data_type: Int32}
+        "#;
+        let row = "<r><v>7</v></r>";
+        let id_of_row = |document: &str| {
+            let batches = parse(document, config);
+            let ids = batches["t"].column(0);
+            let ids = ids.as_any().downcast_ref::<Int32Array>().unwrap();
+            ids.iter().collect::<Vec<_>>()
+        };
+        let document = format!(r#"<d><c id="1"/><c id="2"></c><c id="3">{row}</c></d>"#);
+        assert_eq!(id_of_row(&document), [Some(3)]);
+        let document = format!(r#"<d><c id="1"/><c>{row}</c></d>"#);
+        assert_eq!(id_of_row(&document), [None]);
+        assert_eq!(id_of_row(r#"<d><c id="1"/><c id="2"/></d>"#), []);
+
+        let twice = format!(r#"<d xmlns:x="u"><c id="1" x:id="2">{row}</c></d>"#);
+        let error = parse_document(twice.as_bytes(), &config_from_yaml!(config)).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("attribute appeared more than once")
+        );
+    }
+
+    #[test]
+    fn a_prefix_declaration_is_not_an_attribute_unless_names_are_literal() {
+        let xml = r#"<d><r><p xmlns:id="7"/></r></d>"#;
+        let batches = parse(xml, ID_OF_P);
+        assert_eq!(batches["t"].column(0).null_count(), 1);
+
+        let literal = ID_OF_P.replace("@id", "@xmlns:id");
+        let mut config = Config::from_yaml_str(&literal).unwrap();
+        config.parser_options.strip_namespaces = false;
+        let batches = parse_document(xml.as_bytes(), &config).unwrap();
+        let ids = batches["t"].column(0);
+        let ids = ids.as_any().downcast_ref::<Int32Array>().unwrap();
+        assert_eq!(ids.values(), &[7]);
     }
 
     #[test]
