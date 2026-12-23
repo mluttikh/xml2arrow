@@ -211,6 +211,9 @@ cargo bench --bench parse_benchmark -- --baseline before 'parse_(tiny|small|wide
 - `src/engine/mapped.rs`, `src/engine/cell.rs` — the engine's steps under the
   version 2 rules. The event loop is compiled separately for them (`MAPPED`), so
   version 1 does not pay for them. Performance critical.
+- `src/engine/namespaces.rs` — which prefix stands for which namespace of the
+  config at this point in the document. Not asked for if no path names one.
+- `src/times.rs` — text to dates and times, strictly as XML Schema writes them.
 - `src/engine.rs` — follows a plan through a document; rows, index columns,
   batches. Performance critical.
 - `src/columns.rs` — value buffers, conversion, Arrow builders. Performance critical.

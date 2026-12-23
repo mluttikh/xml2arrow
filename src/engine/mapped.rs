@@ -9,12 +9,14 @@
 
 use std::sync::Arc;
 
-use arrow::array::{ArrayRef, UInt32Builder, UInt64Builder};
+use arrow::array::{ArrayBuilder, ArrayRef, AsArray, StringBuilder, UInt32Builder, UInt64Builder};
 
 use super::cell::{At, Cell, Refusal};
+use super::namespaces::Namespaces;
 use super::{Engine, Index};
 use crate::columns::{Column, missing, value_too_large};
 use crate::errors::{Error, ParseKind, Result};
+use crate::mapping::Info;
 use crate::plan::{
     Actions, CellRules, Choice, ColumnPlan, From, MappedPlan, Missing, NodeId, NumberPlan, Plan,
     Take,
@@ -28,6 +30,12 @@ pub(super) struct Mapped {
     counters: Vec<Counter>,
     /// The number columns of each table, aligned with `MappedTable::numbers`.
     numbers: Vec<Vec<Numbers>>,
+    /// Where the open rows of each table start, outermost first, if a column
+    /// asks for it. Never fewer than there have been at once, like `Cell::rows`.
+    starts: Vec<Vec<RowStart>>,
+    /// Where the reader is, if a column asks for it.
+    here: Position,
+    namespaces: Namespaces,
     /// The number of open rows of each table. They lie inside each other.
     open_rows: Vec<usize>,
     /// Columns that take all text inside an element that is open, one entry for
@@ -49,16 +57,37 @@ struct Counter {
     before_document: u64,
 }
 
+/// The start of a tag, or of anything else the reader reads at once.
+#[derive(Default, Clone, Copy)]
+struct Position {
+    byte: u64,
+    /// The number of line breaks before it.
+    lines: u64,
+}
+
+#[derive(Default)]
+struct RowStart {
+    at: Position,
+    name: Vec<u8>,
+}
+
 enum Numbers {
-    Key(Index<UInt64Builder>),
-    Position(Index<UInt32Builder>),
+    Wide(Index<UInt64Builder>),
+    Narrow(Index<UInt32Builder>),
+    /// Not a number, but filled in the same way: the name of the row's element.
+    Name(Index<StringBuilder>),
 }
 
 impl Mapped {
     pub fn new(plan: &MappedPlan) -> Self {
-        let column = |number: &NumberPlan| match plan.counters[number.counter].is_key {
-            true => Numbers::Key(Index::default()),
-            false => Numbers::Position(Index::default()),
+        let column = |number: &NumberPlan| match number {
+            NumberPlan::Key(_)
+            | NumberPlan::Parent(_)
+            | NumberPlan::Info(Info::Line | Info::Byte) => Numbers::Wide(Index::default()),
+            NumberPlan::Position(_) | NumberPlan::Info(Info::Document) => {
+                Numbers::Narrow(Index::default())
+            }
+            NumberPlan::Info(Info::Element) => Numbers::Name(Index::default()),
         };
         Self {
             cells: plan
@@ -72,6 +101,9 @@ impl Mapped {
                 .iter()
                 .map(|table| table.numbers.iter().map(column).collect())
                 .collect(),
+            starts: plan.tables.iter().map(|_| Vec::new()).collect(),
+            here: Position::default(),
+            namespaces: Namespaces::default(),
             open_rows: vec![0; plan.tables.len()],
             whole: Vec::new(),
             more_full_tables: Vec::new(),
@@ -92,6 +124,21 @@ impl Mapped {
         }
         self.open_rows.fill(0);
         self.whole.clear();
+        self.here = Position::default();
+        self.namespaces.clear();
+    }
+
+    /// The rows since the last document are of this one. In `info: document` that
+    /// is only filled in here, because a failed document has no number.
+    pub fn end_document(&mut self, plan: &MappedPlan, number: u32, table: usize, rows: usize) {
+        for (numbers, plan) in self.numbers[table]
+            .iter_mut()
+            .zip(&plan.tables[table].numbers)
+        {
+            if let (Numbers::Narrow(index), NumberPlan::Info(Info::Document)) = (numbers, plan) {
+                index.rows.append_value_n(number, rows);
+            }
+        }
     }
 
     /// A failed document uses no numbers.
@@ -104,17 +151,35 @@ impl Mapped {
     pub fn undo_rows(&mut self, table: usize, rows: usize) {
         for numbers in &mut self.numbers[table] {
             match numbers {
-                Numbers::Key(index) => index.undo_document(rows),
-                Numbers::Position(index) => index.undo_document(rows),
+                Numbers::Wide(index) => index.undo_document(rows),
+                Numbers::Narrow(index) => index.undo_document(rows),
+                Numbers::Name(index) => index.undo_document(rows),
             }
         }
     }
 
-    pub fn finish_numbers(&mut self, table: usize, arrays: &mut Vec<ArrayRef>) -> Result<()> {
-        for numbers in &mut self.numbers[table] {
+    pub fn finish_numbers(
+        &mut self,
+        plan: &MappedPlan,
+        table: usize,
+        rows: usize,
+        arrays: &mut Vec<ArrayRef>,
+    ) -> Result<()> {
+        for (numbers, plan) in self.numbers[table]
+            .iter_mut()
+            .zip(&plan.tables[table].numbers)
+        {
+            if let (Numbers::Narrow(index), NumberPlan::Info(Info::Document)) =
+                (&mut *numbers, plan)
+            {
+                // Outside a session nothing ends a document. It is the first.
+                let filled = index.kept.rows() + index.rows.len();
+                index.rows.append_value_n(0, rows - filled);
+            }
             arrays.push(match numbers {
-                Numbers::Key(index) => index.finish()?,
-                Numbers::Position(index) => index.finish()?,
+                Numbers::Wide(index) => index.finish()?,
+                Numbers::Narrow(index) => index.finish()?,
+                Numbers::Name(index) => index.finish()?,
             });
         }
         Ok(())
@@ -123,8 +188,10 @@ impl Mapped {
     pub fn reserve_numbers(&mut self, table: usize, rows: usize) {
         for numbers in &mut self.numbers[table] {
             match numbers {
-                Numbers::Key(index) => index.rows = UInt64Builder::with_capacity(rows),
-                Numbers::Position(index) => index.rows = UInt32Builder::with_capacity(rows),
+                Numbers::Wide(index) => index.rows = UInt64Builder::with_capacity(rows),
+                Numbers::Narrow(index) => index.rows = UInt32Builder::with_capacity(rows),
+                // Its text is most likely short, and grows on its own.
+                Numbers::Name(index) => index.rows = StringBuilder::with_capacity(rows, 0),
             }
         }
     }
@@ -144,7 +211,7 @@ impl Engine {
     /// Comes before the first element. The rows of `rows: /` start here.
     pub fn start_document_mapped(&mut self) {
         let (plan, state) = mapped!(self);
-        state.start_rows(&plan.actions[NodeId::ROOT.index()], &self.plan);
+        state.start_rows(&plan.actions[NodeId::ROOT.index()], &self.plan, b"");
     }
 
     /// The document is complete, or a stop path ended it: also then the rows of
@@ -176,10 +243,48 @@ impl Engine {
         self.plan.mapped.as_ref()?.choices.get(index)
     }
 
+    /// Whether the reader has to say where it is, with [`Engine::set_position`].
+    #[inline]
+    pub fn tracks_position(&self) -> bool {
+        self.plan.tracks_position()
+    }
+
+    /// The next step comes from this place in the document.
+    pub fn set_position(&mut self, byte: u64, lines: u64) {
+        if let Some(state) = &mut self.mapped {
+            state.here = Position { byte, lines };
+        }
+    }
+
+    /// Whether the reader has to look for declarations of namespaces.
+    #[inline]
+    pub fn needs_namespaces(&self) -> bool {
+        // Inside an element that is not configured no name matters.
+        let mapped = self.plan.mapped.as_ref();
+        mapped.is_some_and(|plan| !plan.namespaces.is_empty()) && self.is_known()
+    }
+
+    /// The element that opens next declares a namespace.
+    pub fn declare_namespace(&mut self, prefix: &[u8], uri: &[u8]) {
+        let depth = self.parents.len() + 1;
+        let (plan, state) = mapped!(self);
+        state
+            .namespaces
+            .declare(depth, prefix, uri, &plan.namespaces);
+    }
+
+    /// The number of the namespace of an element or attribute, if a path names
+    /// it. An attribute without a prefix is in none.
+    pub fn namespace(&self, prefix: &[u8]) -> Option<usize> {
+        let plan = self.plan.mapped.as_ref()?;
+        let state = self.mapped.as_ref()?;
+        state.namespaces.find(prefix, &plan.namespaces)
+    }
+
     /// An element opens, at a node. Returns whether its attributes are needed;
     /// if so, they come next.
     #[inline(always)]
-    pub fn open_mapped(&mut self, id: NodeId) -> Result<bool> {
+    pub fn open_mapped(&mut self, id: NodeId, name: &[u8]) -> Result<bool> {
         self.parents.push(self.current);
         self.current = id;
         let Some(node) = self.plan.node(id) else {
@@ -195,7 +300,7 @@ impl Engine {
             state.counters[counter].next = 0;
         }
         if !actions.rows.is_empty() || !actions.counts.is_empty() {
-            state.start_rows(actions, &self.plan);
+            state.start_rows(actions, &self.plan, name);
         }
         for &take in &actions.takes {
             let (column, at) = (take.column, state.at(take));
@@ -275,6 +380,10 @@ impl Engine {
             return Ok(false);
         };
         let closed = std::mem::replace(&mut self.current, parent);
+        let depth = self.parents.len();
+        if let Some(state) = &mut self.mapped {
+            state.namespaces.leave(depth);
+        }
         let Some(node) = self.plan.node(closed) else {
             return Ok(false);
         };
@@ -283,7 +392,7 @@ impl Engine {
         let actions = &plan.actions[closed.index()];
         for &take in &actions.takes {
             let at = state.at(take);
-            state.cells[take.column].end_element(at);
+            state.cells[take.column].end_element(at, &plan.rules[take.column]);
         }
         state
             .whole
@@ -349,34 +458,54 @@ impl Engine {
             let (plan, state) = mapped!(self);
             let counts = &plan.actions[node.index()].counts;
             let number_plans = &plan.tables[table].numbers;
+            let row = state.open_rows[table] - 1;
+            let mut bytes = 0;
             for (numbers, number_plan) in state.numbers[table].iter_mut().zip(number_plans) {
-                let open = &state.counters[number_plan.counter].open;
-                match numbers {
-                    Numbers::Key(index) if number_plan.is_parent => {
-                        // The innermost may be this very element.
-                        let own = usize::from(counts.contains(&number_plan.counter));
-                        index
-                            .rows
-                            .append_option(open.iter().rev().nth(own).copied());
+                match (numbers, *number_plan) {
+                    (Numbers::Wide(index), NumberPlan::Key(counter)) => {
+                        let open = &state.counters[counter].open;
+                        index.rows.append_value(innermost(open));
                     }
-                    Numbers::Key(index) => index.rows.append_value(innermost(open)),
-                    Numbers::Position(index) => match u32::try_from(innermost(open)) {
-                        Ok(row) => index.rows.append_value(row),
-                        Err(_) => {
-                            let of = plan.counters[number_plan.counter].table;
-                            return Err(self.row_index_overflow(of));
+                    (Numbers::Wide(index), NumberPlan::Parent(counter)) => {
+                        // The innermost may be this very element.
+                        let own = usize::from(counts.contains(&counter));
+                        let around = state.counters[counter].open.iter().rev().nth(own);
+                        index.rows.append_option(around.copied());
+                    }
+                    (Numbers::Narrow(index), NumberPlan::Position(counter)) => {
+                        match u32::try_from(innermost(&state.counters[counter].open)) {
+                            Ok(row) => index.rows.append_value(row),
+                            Err(_) => {
+                                return Err(self.row_index_overflow(plan.counters[counter].table));
+                            }
                         }
-                    },
+                    }
+                    (Numbers::Wide(index), NumberPlan::Info(info)) => {
+                        let at = &state.starts[table][row].at;
+                        index.rows.append_value(match info {
+                            Info::Byte => at.byte,
+                            _ => at.lines + 1,
+                        });
+                    }
+                    (Numbers::Name(index), _) => {
+                        let name = std::str::from_utf8(&state.starts[table][row].name)?;
+                        index.rows.append_value(name);
+                        bytes += name.len();
+                    }
+                    // `info: document` waits for the end of the document.
+                    _ => {}
                 }
             }
             let rows = &mut self.tables[table];
-            let row = state.open_rows[table] - 1;
-            let mut bytes = 0;
             for index in table_plan.columns.clone() {
                 let column_plan = &self.plan.columns[index];
                 let (column, cell) = (&mut self.columns[index], &mut state.cells[index]);
-                bytes += append(column, cell, row, column_plan, &plan.rules[index])
-                    .map_err(|error| error.with_row(rows.row))?;
+                let rules = &plan.rules[index];
+                let added = match rules.is_list {
+                    true => append_list(column, cell, row, column_plan, rules),
+                    false => append(column, cell, row, column_plan, rules),
+                };
+                bytes += added.map_err(|error| error.with_row(rows.row))?;
             }
             rows.rows_in_batch += 1;
             rows.bytes_in_batch = rows.bytes_in_batch.saturating_add(bytes);
@@ -434,6 +563,25 @@ impl Engine {
             return Ok(());
         };
         let table_plan = &self.plan.tables[table];
+        for (place, numbers) in state.numbers[table].iter().enumerate() {
+            let Numbers::Name(index) = numbers else {
+                continue;
+            };
+            let more = state.starts[table][state.open_rows[table] - 1].name.len();
+            if index.kept.text_bytes() + index.rows.values_slice().len() + more
+                > self.max_text_bytes
+            {
+                let order = &plan.tables[table].order;
+                let field = order
+                    .iter()
+                    .position(|made| *made == place)
+                    .unwrap_or_default();
+                return Err(Error::ColumnTooLarge {
+                    table: Arc::clone(&table_plan.name),
+                    field: Arc::from(table_plan.schema.field(field).name().as_str()),
+                });
+            }
+        }
         for index in table_plan.columns.clone() {
             let column = &self.columns[index];
             let default = match &plan.rules[index].missing {
@@ -454,7 +602,7 @@ impl Engine {
 }
 
 impl Mapped {
-    fn start_rows(&mut self, actions: &Actions, plan: &Plan) {
+    fn start_rows(&mut self, actions: &Actions, plan: &Plan, name: &[u8]) {
         for &counter in &actions.counts {
             let counter = &mut self.counters[counter];
             counter.open.push(counter.next);
@@ -466,6 +614,19 @@ impl Mapped {
                 for column in plan.tables[table].columns.clone() {
                     self.cells[column].make_room(self.open_rows[table]);
                 }
+            }
+            if plan
+                .mapped
+                .as_ref()
+                .is_some_and(|plan| plan.tables[table].keeps_start)
+            {
+                let (starts, row) = (&mut self.starts[table], self.open_rows[table] - 1);
+                if starts.len() == row {
+                    starts.push(RowStart::default());
+                }
+                starts[row].at = self.here;
+                starts[row].name.clear();
+                starts[row].name.extend_from_slice(name);
             }
         }
     }
@@ -496,6 +657,24 @@ impl Mapped {
 #[inline]
 fn innermost(open: &[u64]) -> u64 {
     *open.last().expect("checked when the config was loaded")
+}
+
+/// Adds the row's items to the column, and returns their length.
+fn append_list(
+    column: &mut Column,
+    cell: &mut Cell,
+    row: usize,
+    plan: &ColumnPlan,
+    rules: &CellRules,
+) -> Result<usize> {
+    let (items, too_large) = cell.items(row);
+    if too_large {
+        return Err(value_too_large(plan, rules.max_value_bytes));
+    }
+    let mut length = 0;
+    column.append_list(items.inspect(|item| length += item.len()), plan)?;
+    cell.end_row(row, false);
+    Ok(length)
 }
 
 /// Adds the row's value to the column, and returns its length.
@@ -537,4 +716,23 @@ fn append(
     }
     cell.end_row(row, is_absent);
     Ok(length)
+}
+
+impl Index<StringBuilder> {
+    fn finish(&mut self) -> Result<ArrayRef> {
+        self.kept.join(Arc::new(self.rows.finish()))
+    }
+
+    /// See the other `Index::undo_document`.
+    fn undo_document(&mut self, rows: usize) {
+        let keep = rows - self.kept.rows();
+        if self.rows.len() == keep {
+            return;
+        }
+        let all: ArrayRef = Arc::new(self.rows.finish());
+        if let Some(copy) = self.kept.cut(&all, keep) {
+            let appended = self.rows.append_array(copy.as_string());
+            appended.expect("the text fitted in one column before");
+        }
+    }
 }
