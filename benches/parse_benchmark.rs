@@ -2,7 +2,7 @@ use codspeed_criterion_compat::{
     BenchmarkId, Criterion, Throughput, criterion_group, criterion_main,
 };
 use std::time::Duration;
-use xml2arrow::{BatchOptions, Config, Parser};
+use xml2arrow::{BatchOptions, Config, Parser, SessionOptions};
 
 /// Generate realistic XML matching industrial use case
 fn generate_realistic_xml(num_measurements: usize, num_sensors: usize) -> String {
@@ -627,6 +627,55 @@ fn bench_parse_streaming(c: &mut Criterion) {
     group.finish();
 }
 
+/// Many small documents, each parsed on its own and all in one session.
+///
+/// Setting up the tables is most of the cost of a small document, and a session
+/// pays it once. The broken documents show that undoing one costs the others
+/// nothing.
+fn bench_parse_many(c: &mut Criterion) {
+    const DOCUMENTS: usize = 1000;
+    let xml = generate_realistic_xml(2, 1);
+    // Cut off after the rows. A wrong end tag would do nothing: this config does
+    // not check them.
+    let broken = &xml[..xml.rfind("</data>").unwrap()];
+    let config = get_config();
+    let parser = Parser::new(&config).unwrap();
+
+    let mut group = c.benchmark_group("parse_many");
+    group.sample_size(50);
+    group.measurement_time(Duration::from_secs(10));
+    group.warm_up_time(Duration::from_secs(3));
+    group.throughput(Throughput::Bytes((xml.len() * DOCUMENTS) as u64));
+
+    group.bench_function("separately_1K_documents", |b| {
+        b.iter(|| {
+            (0..DOCUMENTS)
+                .map(|_| parser.parse_slice(xml.as_bytes()).unwrap())
+                .collect::<Vec<_>>()
+        });
+    });
+    for (name, broken_one_in) in [
+        ("session_1K_documents", 0),
+        ("session_1K_documents_1_in_100_broken", 100),
+    ] {
+        group.bench_function(name, |b| {
+            b.iter(|| {
+                let options = SessionOptions::default().with_document_column("file");
+                let mut session = parser.session(options).unwrap();
+                for number in 1..=DOCUMENTS {
+                    let is_broken = broken_one_in > 0 && number % broken_one_in == 0;
+                    let document = if is_broken { broken } else { &xml };
+                    let result = session.parse_slice(document.as_bytes());
+                    assert_eq!(result.is_err(), is_broken);
+                }
+                session.finish().unwrap()
+            });
+        });
+    }
+
+    group.finish();
+}
+
 criterion_group!(
     benches,
     bench_parse_tiny,
@@ -635,6 +684,7 @@ criterion_group!(
     bench_parse_large,
     bench_parse_xlarge,
     bench_parse_wide_fanout,
-    bench_parse_streaming
+    bench_parse_streaming,
+    bench_parse_many
 );
 criterion_main!(benches);
