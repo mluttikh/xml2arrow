@@ -11,6 +11,7 @@
 
 mod cell;
 mod mapped;
+mod namespaces;
 
 use std::sync::Arc;
 
@@ -197,6 +198,11 @@ impl Engine {
                 let reason = "all columns in a record batch must have the same length";
                 let reason = ArrowError::InvalidArgumentError(reason.to_string());
                 return Err(batch_error(plan, &reason).into());
+            }
+        }
+        if let (Some(mapped), Some(plan)) = (&mut self.mapped, &self.plan.mapped) {
+            for (index, table) in self.tables.iter().enumerate() {
+                mapped.end_document(plan, number, index, added(table));
             }
         }
         for table in &mut self.tables {
@@ -449,8 +455,8 @@ impl Engine {
         for index in &mut state.indexes {
             arrays.push(index.finish()?);
         }
-        if let Some(mapped) = &mut self.mapped {
-            mapped.finish_numbers(table, &mut arrays)?;
+        if let (Some(mapped), Some(plan)) = (&mut self.mapped, &self.plan.mapped) {
+            mapped.finish_numbers(plan, table, state.rows_in_batch, &mut arrays)?;
         }
         for column in columns.iter_mut() {
             arrays.push(column.finish()?);
@@ -736,6 +742,54 @@ tables:
         engine.open(b"data").unwrap();
         let err = item(&mut engine, b"345").unwrap_err();
         assert!(matches!(err, Error::ColumnTooLarge { .. }));
+    }
+
+    #[test]
+    fn lists_and_element_names_count_towards_the_limit_on_text() {
+        let list = "<a><v>1</v><v>2</v></a>".repeat(4);
+        let cases = [
+            (
+                "v: {path: v, type: list<string>}",
+                list.as_str(),
+                "<a><v>3</v><v>4</v></a>",
+                "<a><v>3</v><v>45</v></a>",
+            ),
+            (
+                "v: {info: element}",
+                "<ab/><ab/><ab/><ab/>",
+                "<cd/>",
+                "<cde/>",
+            ),
+        ];
+        for (column, start, fits, does_not) in cases {
+            let yaml = format!(
+                "version: 2-preview\ntables: {{t: {{rows: '/r/*', columns: {{{column}}}}}}}"
+            );
+            let mapping = crate::mapping::Mapping::from_yaml(&yaml).unwrap();
+            let parser = crate::Parser::from_mapping(&mapping).unwrap();
+            let plan = Arc::new(crate::lower_v2::lower(&mapping).unwrap());
+            let mut engine = Engine::new(plan, usize::MAX, usize::MAX);
+            engine.max_text_bytes = 10;
+            let mut read = |rows: &str, end: &str| {
+                engine.begin_document();
+                let result = parser.read_slice(format!("<r>{rows}{end}").as_bytes(), &mut engine);
+                match &result {
+                    Ok(()) => engine.end_document(0).unwrap(),
+                    Err(_) => engine.undo_document(),
+                }
+                result
+            };
+            read(start, "</r>").unwrap();
+            // Small, so the rows before it are kept and not copied.
+            read("<a/>", "</x>").unwrap_err();
+            let err = read(does_not, "</r>").unwrap_err();
+            assert!(
+                matches!(&err, Error::ColumnTooLarge { field, .. } if &**field == "v"),
+                "{err:?}"
+            );
+            read(fits, "</r>").unwrap();
+            assert_eq!(engine.finish_documents().unwrap()["t"].num_rows(), 5);
+        }
     }
 
     #[test]

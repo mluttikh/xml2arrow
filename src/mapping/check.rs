@@ -530,9 +530,7 @@ impl Checker {
                 if nullable == Some(true) {
                     self.report(at, Kind::NullableWithDefault);
                 }
-                if let Scalar::Plain(plain) = scalar
-                    && !columns::converts(plain, &value)
-                {
+                if !columns::converts(scalar, &value) {
                     let (value, data_type) = (value.clone(), data_type.to_string());
                     self.report(at, Kind::BadDefault { value, data_type });
                 }
@@ -968,17 +966,24 @@ fn scalar(name: &str) -> Option<Scalar> {
     }
 }
 
+fn name<T: PartialEq>(names: &[(&'static str, T)], of: &T) -> &'static str {
+    let found = names.iter().find(|(_, value)| value == of);
+    found.map_or("unknown", |(name, _)| name)
+}
+
+impl std::fmt::Display for Unit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(name(&UNITS, self))
+    }
+}
+
 impl std::fmt::Display for Scalar {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        fn name<T: PartialEq>(names: &[(&'static str, T)], of: &T) -> &'static str {
-            let found = names.iter().find(|(_, value)| value == of);
-            found.map_or("unknown", |(name, _)| name)
-        }
         match self {
             Self::Plain(plain) => f.write_str(name(&PLAIN_TYPES, plain)),
             Self::Date => f.write_str("date"),
-            Self::Timestamp(unit) => write!(f, "timestamp({})", name(&UNITS, unit)),
-            Self::Datetime(unit) => write!(f, "datetime({})", name(&UNITS, unit)),
+            Self::Timestamp(unit) => write!(f, "timestamp({unit})"),
+            Self::Datetime(unit) => write!(f, "datetime({unit})"),
         }
     }
 }
