@@ -200,6 +200,9 @@ cargo bench --bench parse_benchmark -- --baseline before 'parse_(tiny|small|wide
 - `src/migrate.rs` — a version 1 config, as a version 2 file. Its tests convert
   every config of the random corpus and compare the output, so a change to the
   rules of either version shows there.
+- `src/describe.rs` — what elements, attributes and values a document has.
+- `src/check.rs` — which paths of a version 2 config find nothing in a document,
+  and what was probably meant.
 - `src/diff.rs` — how the output of two configs differs on one document.
 - `src/plan.rs` — the compiled form of a config: path tree, tables, columns.
 - `src/lower_v1.rs` — the version 1 config rules, as a plan. **The only module
