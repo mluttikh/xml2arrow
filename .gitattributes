@@ -3,3 +3,7 @@
 # number of preceding lines, and the recorded snapshots stop matching what the
 # harness generates. Pin these files to LF on every platform.
 tests/corpus/** text eol=lf
+
+# Tests run the examples in these, and compare the output shown in them.
+README.md text eol=lf
+docs/** text eol=lf
