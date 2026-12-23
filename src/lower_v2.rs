@@ -366,7 +366,7 @@ fn cell_rules(
 mod oracle;
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::{BatchOptions, Error, Parser, SessionOptions};
     use arrow::array::RecordBatch;
@@ -441,7 +441,7 @@ mod tests {
     }
 
     /// Rows as `a|b;c|d`, with `~` for null.
-    pub(super) fn show(batch: &RecordBatch) -> String {
+    pub(crate) fn show(batch: &RecordBatch) -> String {
         let options = FormatOptions::new().with_null("~");
         let columns: Vec<_> = batch
             .columns()
@@ -1398,6 +1398,22 @@ tables:
         // A default that is no date is found when the file loads.
         let yaml = table("/r/a", "v: {path: v, type: date, default: '2026-02-30'}");
         assert!(Mapping::from_yaml(&yaml).is_err());
+    }
+
+    /// Written from the top of the document, a path into a row is only for rows
+    /// of that kind.
+    #[test]
+    fn a_path_from_the_top_reads_one_kind_of_row() {
+        let yaml = table(
+            "[/r/a, /r/b, '/r/*/c']",
+            "x: {path: /r/a/x, default: none}, i: {path: /r/b/@i, default: none}, \
+             all: {path: x, default: none}, own: {path: /r/a, text: own, default: none}",
+        );
+        let xml = "<r><a i='1'>A<x>2</x></a><b i='3'><x>4</x><c><x>5</x></c></b></r>";
+        assert_eq!(
+            outcome(&yaml, xml),
+            "2|none|2|A;none|none|5|none;none|3|4|none"
+        );
     }
 
     // --- Lists ---
