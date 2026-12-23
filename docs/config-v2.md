@@ -407,6 +407,51 @@ or in a session in none of the documents. It lists every such column.
 
 **`truncated: accept`** keeps the finished rows of a document that breaks off.
 
+## Tools
+
+The module `xml2arrow::tools` helps to write a config. The tools read a document into
+memory, so use a sample. All results can be printed.
+
+**`describe`** shows what is in a document, as a start for a new config:
+
+```rust
+println!("{}", tools::describe(xml)?);
+```
+
+```text
+report: 1
+  station: 2, up to 2 in one report
+    @id: 2, string such as "S1"
+    name: 1, not in 1 of 2 station, string such as "North"
+```
+
+**`check`** tries a config on a document. It names every path that finds nothing,
+which a parse does not tell you:
+
+```rust
+println!("{}", tools::check(yaml, xml)?);
+```
+
+```text
+Table 'stations' has 0 row(s)
+Path '/report/statoin' in 'rows' of table 'stations' finds nothing: there is no 'statoin' in '/report'; did you mean 'station'?
+```
+
+**`migrate`** converts a version 1 config, and **`diff`** compares the output of two
+configs on a document:
+
+```rust
+let old = Config::from_yaml_file("old.yaml")?;
+let migration = tools::migrate(&old)?;
+std::fs::write("new.yaml", migration.yaml())?;
+println!("{}", migration.notes().join("\n"));
+
+let new = Parser::from_yaml_file("new.yaml")?;
+println!("{}", tools::diff(&Parser::new(&old)?, &new, xml)?);
+```
+
+The new config gives the same tables, apart from what is in the notes.
+
 ## Coming from version 1
 
 | Version 1 | Version 2 |

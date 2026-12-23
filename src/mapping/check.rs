@@ -1366,8 +1366,8 @@ tables:
         "Table 't' has no 'rows'",
     ])]
     #[case("t: {rows: /a, xml_path: /a, columns: {}}", &[
-        "Unknown key 'xml_path' in table 't'; that is version 1. Convert the file with \
-         'xml2arrow migrate'",
+        "Unknown key 'xml_path' in table 't'; that is version 1. The 'migrate' tool of \
+         xml2arrow converts a file",
     ])]
     #[case("t: {rows: /a, columns: {}, color: red}", &[
         "Unknown key 'color' in table 't'; the keys here are rows, columns, defaults",

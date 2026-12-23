@@ -244,7 +244,8 @@ pub enum Error {
     },
     /// A version 2 configuration cannot be used. It is checked as a whole, so
     /// this holds everything that is wrong with it, in the order of the file.
-    /// See [`Parser::from_yaml_str`](crate::Parser::from_yaml_str).
+    /// See [`Parser::from_yaml_str`](crate::Parser::from_yaml_str). The
+    /// [`tools`](crate::tools) also use it for a configuration they cannot handle.
     ConfigProblems {
         /// At least one.
         problems: Vec<ConfigProblem>,

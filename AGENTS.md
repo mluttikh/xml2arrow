@@ -118,7 +118,7 @@ Inside `process_xml_events`, `process_xml_events_slice`, `handle_event`, and
 Treat `src/lib.rs` re-exports as the public API; avoid breaking changes:
 `parse_xml`, `parse_xml_slice`, `Parser`, `Session`, `SessionOptions`, `Config`, `ConfigBuilder`,
 `TableConfig`, `TableConfigBuilder`, `FieldConfig`, `FieldConfigBuilder`,
-`ParserOptions`, `DType`, `Lint`, `Error`, `Result`, and the
+`ParserOptions`, `DType`, `Lint`, `Error`, `Result`, the module `tools`, and the
 `config_from_yaml!` macro.
 
 `Config`, `TableConfig`, `FieldConfig`, `ParserOptions` and `DType` are
@@ -203,6 +203,8 @@ cargo bench --bench parse_benchmark -- --baseline before 'parse_(tiny|small|wide
 - `src/migrate.rs` — a version 1 config, as a version 2 file. Its tests convert
   every config of the random corpus and compare the output, so a change to the
   rules of either version shows there.
+- `src/tools.rs` — the public side of `migrate`, `describe`, `check` and `diff`. Its
+  results are opaque and give text, so what is behind them can change.
 - `src/describe.rs` — what elements, attributes and values a document has.
 - `src/check.rs` — which paths of a version 2 config find nothing in a document,
   and what was probably meant.
@@ -212,9 +214,9 @@ cargo bench --bench parse_benchmark -- --baseline before 'parse_(tiny|small|wide
   that knows them.**
 - `src/mapping.rs`, `src/mapping/` — version 2 of the config format: reads a file
   and checks it. **All version 2 validation lives here**, in `check.rs`.
-- `src/lower_v2.rs` — a checked version 2 file, as a plan. `src/lower_v2/paths.rs` makes one state machine of all its paths, so
-  that an element is one lookup with wildcards too. `src/lower_v2/oracle.rs`
-  holds the engine against a second, simple implementation of the rules on random
+- `src/lower_v2.rs` — a checked version 2 file, as a plan.
+  `src/lower_v2/paths.rs` makes one state machine of all its paths, so that an
+  element is one lookup with wildcards too. `src/lower_v2/oracle.rs` holds the engine against a second, simple implementation of the rules on random
   configs; after a change to them, run it with a few dozen values of
   `ORACLE_SEED`.
 - `src/engine/mapped.rs`, `src/engine/cell.rs` — the engine's steps under the
