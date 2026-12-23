@@ -1593,7 +1593,7 @@ fn test_config_for_a_newer_version_is_rejected_by_name() {
         for result in [Config::from_yaml_str(yaml), Config::from_yaml_file(&path)] {
             let message = result.unwrap_err().to_string();
             assert!(
-                message.contains("version 2") && message.contains("newer release"),
+                message.contains("version 2") && message.contains("Parser::from_yaml_file"),
                 "unhelpful error: {message}"
             );
         }
@@ -1635,4 +1635,21 @@ fn test_attribute_values_of_one_row_are_not_joined() {
             );
         }
     }
+}
+
+/// A YAML file that starts with a byte order mark, as some Windows editors save
+/// it, failed to load as soon as it had two keys at the top: "deserializing from
+/// YAML containing more than one document is not supported".
+#[test]
+fn a_config_file_may_start_with_a_byte_order_mark() {
+    let yaml = "\u{feff}version: 1\ntables: []\nparser_options: {trim_text: true}\n";
+    assert!(
+        Config::from_yaml_str(yaml)
+            .unwrap()
+            .parser_options
+            .trim_text
+    );
+    let file = write_xml_tempfile(yaml);
+    assert!(Config::from_yaml_file(file.path()).is_ok());
+    assert!(Parser::from_yaml_file(file.path()).is_ok());
 }
