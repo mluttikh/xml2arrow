@@ -27,7 +27,7 @@ Add the following to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-xml2arrow = "0.20.0"
+xml2arrow = "0.21.0"
 ```
 
 ## Features
