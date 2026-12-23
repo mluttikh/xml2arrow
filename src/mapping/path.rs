@@ -359,6 +359,28 @@ pub(crate) fn meet(a: &[Step], b: &[Step]) -> Meeting {
     meeting
 }
 
+/// As a path from the top of the document, for messages about a value.
+impl fmt::Display for super::Place {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        for step in &self.steps {
+            match step {
+                Step::AnyDepth => f.write_str("/**")?,
+                Step::Element { name, condition } => {
+                    let name = name.as_ref().map_or("*", |name| &name.local);
+                    write!(f, "/{name}")?;
+                    if let Some(Condition { attribute, value }) = condition {
+                        write!(f, "[@{}='{value}']", attribute.local)?;
+                    }
+                }
+            }
+        }
+        match &self.attribute {
+            Some(attribute) => write!(f, "/@{}", attribute.local),
+            None => Ok(()),
+        }
+    }
+}
+
 impl fmt::Display for PathProblem {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {

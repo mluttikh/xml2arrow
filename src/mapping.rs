@@ -16,7 +16,9 @@ mod path;
 mod problem;
 mod yaml;
 
-use path::{Name, Names, Step};
+pub(crate) use path::{Name, Step, meet};
+
+use path::Names;
 use problem::{At, Hint, Kind, Problem};
 
 use crate::errors::Error;

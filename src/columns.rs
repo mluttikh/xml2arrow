@@ -147,6 +147,19 @@ impl Column {
         Ok(())
     }
 
+    /// Appends a value that is there, without the version 1 rules above.
+    #[inline]
+    pub fn append(&mut self, value: &[u8], plan: &ColumnPlan) -> Result<()> {
+        self.values.append(value, false, plan)
+    }
+
+    /// Only for a nullable column.
+    pub fn append_null(&mut self, plan: &ColumnPlan) {
+        debug_assert!(plan.nullable);
+        let appended = self.values.append(b"", true, plan);
+        appended.expect("no value is null in a nullable column");
+    }
+
     pub fn finish(&mut self) -> Result<ArrayRef> {
         self.kept.join(self.values.finish())
     }
@@ -532,7 +545,7 @@ pub(crate) fn converts(data_type: DType, text: &str) -> bool {
 
 #[cold]
 #[inline(never)]
-fn missing(plan: &ColumnPlan) -> Error {
+pub(crate) fn missing(plan: &ColumnPlan) -> Error {
     Error::MissingRequiredField {
         field: Arc::from(plan.field.name().as_str()),
         path: Arc::from(plan.path.as_str()),
@@ -542,7 +555,7 @@ fn missing(plan: &ColumnPlan) -> Error {
 
 #[cold]
 #[inline(never)]
-fn value_too_large(plan: &ColumnPlan, limit: usize) -> Error {
+pub(crate) fn value_too_large(plan: &ColumnPlan, limit: usize) -> Error {
     Error::ValueTooLarge {
         field: Arc::from(plan.field.name().as_str()),
         path: Arc::from(plan.path.as_str()),

@@ -347,6 +347,15 @@ pub enum ParseKind {
     /// values that never appeared in the document. The already-captured
     /// value travels in `ParseError::value`.
     DuplicateValue,
+    // The two below belong to version 2 of the config format, which cannot be
+    // used yet. They become visible together with it.
+    /// A column that reads plain text met an element in it, whose name travels
+    /// in `ParseError::value`.
+    #[doc(hidden)]
+    MarkupInText,
+    /// A value from outside the row came after a row that needed it.
+    #[doc(hidden)]
+    LateValue,
 }
 
 /// Which transform was attempted on a type that doesn't support it.
@@ -508,6 +517,14 @@ impl fmt::Display for Error {
                         } else {
                             "element"
                         }
+                    ),
+                    ParseKind::MarkupInText => write!(
+                        f,
+                        "Element <{value}> inside column '{field}' at {path}, which reads plain text; set 'text: all' to include its text, or 'text: own' to leave it out"
+                    ),
+                    ParseKind::LateValue => write!(
+                        f,
+                        "Value for column '{field}' at {path} comes after a row that needed it; put it in a table of its own and join"
                     ),
                 }?;
                 write_location(f, location)
@@ -926,6 +943,20 @@ mod tests {
                 path: Arc::from("/p"),
                 value: "2".into(),
                 kind: ParseKind::DuplicateValue,
+                location: Box::default(),
+            },
+            Error::ParseError {
+                field: Arc::from("f"),
+                path: Arc::from("/p"),
+                value: "b".into(),
+                kind: ParseKind::MarkupInText,
+                location: Box::default(),
+            },
+            Error::ParseError {
+                field: Arc::from("f"),
+                path: Arc::from("/p"),
+                value: String::new(),
+                kind: ParseKind::LateValue,
                 location: Box::default(),
             },
             Error::MissingRequiredField {
