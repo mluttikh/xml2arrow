@@ -6,21 +6,28 @@
 //! and converted once, when the row is complete.
 
 use std::ops::{Add, Mul};
+use std::panic::AssertUnwindSafe;
 use std::str::FromStr;
 use std::sync::Arc;
 
 use arrow::array::{
-    ArrayRef, ArrowPrimitiveType, BooleanBuilder, Float32Builder, Float64Builder, Int8Builder,
-    Int16Builder, Int32Builder, Int64Builder, PrimitiveBuilder, StringBuilder, UInt8Builder,
-    UInt16Builder, UInt32Builder, UInt64Builder,
+    Array, ArrayBuilder, ArrayRef, ArrowPrimitiveType, AsArray, BooleanBuilder, Float32Builder,
+    Float64Builder, Int8Builder, Int16Builder, Int32Builder, Int64Builder, PrimitiveBuilder,
+    StringBuilder, UInt8Builder, UInt16Builder, UInt32Builder, UInt64Builder,
 };
 
 use crate::config::DType;
 use crate::errors::{Error, ParseKind, Result};
 use crate::plan::ColumnPlan;
 
+/// The length an Arrow `Utf8` array can address with its `i32` offsets. The
+/// builder panics when it is passed.
+pub(crate) const MAX_TEXT_BYTES: usize = i32::MAX as usize;
+
 pub(crate) struct Column {
     values: Values,
+    /// The rows before the ones in `values`, after a document was undone.
+    kept: Kept,
     /// The current row's value so far.
     pub value: Vec<u8>,
     /// Whether the row has a value, which may be an empty one: `<![CDATA[]]>`
@@ -32,9 +39,11 @@ pub(crate) struct Column {
     ///
     /// Apart from `has_value`, so that `<v/><v>2</v>` stays legal.
     present: bool,
-    /// Whether anything was found for this column in the whole document, for
-    /// `error_on_unmatched_fields`. Never reset.
+    /// Whether anything was found for this column, for
+    /// `error_on_unmatched_fields`. Only undoing a document resets it.
     pub matched: bool,
+    /// `matched` as it was when the document began.
+    matched_before: bool,
     /// Set when a piece was refused because of `max_value_bytes`. Reported when
     /// the row is complete.
     too_large: bool,
@@ -48,10 +57,12 @@ impl Column {
     pub fn new(plan: &ColumnPlan) -> Self {
         Self {
             values: Values::new(plan.data_type),
+            kept: Kept::default(),
             value: Vec::with_capacity(128),
             has_value: false,
             present: false,
             matched: false,
+            matched_before: false,
             too_large: false,
             held_whitespace: Vec::new(),
         }
@@ -135,8 +146,51 @@ impl Column {
         Ok(())
     }
 
-    pub fn finish(&mut self) -> ArrayRef {
-        self.values.finish()
+    pub fn finish(&mut self) -> Result<ArrayRef> {
+        self.kept.join(self.values.finish())
+    }
+
+    /// Prepares for the next document of a session. The last one may have left
+    /// a value behind that no row took, if it stopped early.
+    pub fn begin_document(&mut self) {
+        self.clear_value();
+        self.matched_before = self.matched;
+    }
+
+    /// Goes back to the first `rows` rows, and forgets that the document
+    /// matched anything.
+    pub fn undo_document(&mut self, rows: usize) {
+        self.clear_value();
+        self.matched = self.matched_before;
+        let keep = rows - self.kept.rows();
+        if self.values.len() == keep {
+            return;
+        }
+        let all = self.values.finish();
+        self.values = Values::new(self.values.data_type());
+        if let Some(copy) = self.kept.cut(&all, keep) {
+            self.values.append_array(&copy);
+        }
+    }
+
+    fn clear_value(&mut self) {
+        self.value.clear();
+        self.has_value = false;
+        self.present = false;
+        self.too_large = false;
+        self.held_whitespace.clear();
+    }
+
+    /// The bytes of text in the rows so far; zero if the column holds no text.
+    pub fn text_bytes(&self) -> usize {
+        match &self.values {
+            Values::Utf8(builder) => self.kept.text_bytes() + builder.values_slice().len(),
+            _ => 0,
+        }
+    }
+
+    pub fn is_text(&self) -> bool {
+        matches!(self.values, Values::Utf8(_))
     }
 
     /// Makes room for another batch like the last one. Arrow's `finish` leaves
@@ -145,6 +199,79 @@ impl Column {
     pub fn reserve(&mut self, rows: usize, bytes: usize) {
         self.values = Values::with_capacity(self.values.data_type(), rows, bytes);
     }
+}
+
+/// The leading rows of a column that had to be closed off from its builder.
+///
+/// Arrow's builders cannot drop rows. To undo a document, the builder is
+/// finished, the rows before the document are kept here, and a new builder
+/// takes over. So documents that parse pay nothing for the ones that do not.
+///
+/// Nearly always empty, so it is no more than an empty pointer then: every
+/// column of every parse has one, and a small document notices.
+#[derive(Default)]
+pub(crate) struct Kept(Option<Box<Pieces>>);
+
+#[derive(Default)]
+struct Pieces {
+    /// `dyn Array` does not promise to be unwind safe, and without the promise
+    /// `BatchStream` would no longer be. It holds here: arrays never change.
+    arrays: AssertUnwindSafe<Vec<ArrayRef>>,
+    rows: usize,
+    text_bytes: usize,
+}
+
+impl Kept {
+    pub fn rows(&self) -> usize {
+        self.0.as_ref().map_or(0, |pieces| pieces.rows)
+    }
+
+    fn text_bytes(&self) -> usize {
+        self.0.as_ref().map_or(0, |pieces| pieces.text_bytes)
+    }
+
+    /// Keeps the first `rows` rows of `array`, or returns them if the caller
+    /// should copy them into the new builder instead.
+    ///
+    /// A piece shares the memory of the whole array, undone rows included. That
+    /// is fine as long as they are the smaller part. If they are not, a large
+    /// broken document would stay in memory, and copying costs less than
+    /// reading that document did.
+    pub fn cut(&mut self, array: &ArrayRef, rows: usize) -> Option<ArrayRef> {
+        if rows == 0 {
+            return None;
+        }
+        let piece = array.slice(0, rows);
+        let text = text_bytes(&piece);
+        if array.len() - rows >= rows || text_bytes(array) - text > text {
+            return Some(piece);
+        }
+        let pieces = self.0.get_or_insert_default();
+        pieces.rows += rows;
+        pieces.text_bytes += text;
+        pieces.arrays.push(piece);
+        None
+    }
+
+    /// All rows as one array, of which `last` are the ones not kept here.
+    #[inline]
+    pub fn join(&mut self, last: ArrayRef) -> Result<ArrayRef> {
+        let Some(pieces) = self.0.take() else {
+            return Ok(last);
+        };
+        let AssertUnwindSafe(mut arrays) = pieces.arrays;
+        arrays.push(last);
+        let arrays: Vec<&dyn Array> = arrays.iter().map(AsRef::as_ref).collect();
+        Ok(arrow::compute::concat(&arrays)?)
+    }
+}
+
+fn text_bytes(array: &ArrayRef) -> usize {
+    array.as_string_opt::<i32>().map_or(0, |text| {
+        let offsets = text.value_offsets();
+        // Offsets never decrease and are never negative.
+        (offsets[offsets.len() - 1] - offsets[0]) as usize
+    })
 }
 
 /// The Arrow builder, as an enum so that appending needs no dynamic dispatch.
@@ -222,6 +349,30 @@ impl Values {
             Self::Float32(_) => DType::Float32,
             Self::Float64(_) => DType::Float64,
             Self::Utf8(_) => DType::Utf8,
+        }
+    }
+
+    fn len(&self) -> usize {
+        each_builder!(self, builder => builder.len())
+    }
+
+    /// Appends rows that came out of a builder of the same type.
+    fn append_array(&mut self, array: &ArrayRef) {
+        match self {
+            Self::Boolean(builder) => builder.append_array(array.as_boolean()),
+            Self::Int8(builder) => builder.append_array(array.as_primitive()),
+            Self::UInt8(builder) => builder.append_array(array.as_primitive()),
+            Self::Int16(builder) => builder.append_array(array.as_primitive()),
+            Self::UInt16(builder) => builder.append_array(array.as_primitive()),
+            Self::Int32(builder) => builder.append_array(array.as_primitive()),
+            Self::UInt32(builder) => builder.append_array(array.as_primitive()),
+            Self::Int64(builder) => builder.append_array(array.as_primitive()),
+            Self::UInt64(builder) => builder.append_array(array.as_primitive()),
+            Self::Float32(builder) => builder.append_array(array.as_primitive()),
+            Self::Float64(builder) => builder.append_array(array.as_primitive()),
+            Self::Utf8(builder) => builder
+                .append_array(array.as_string())
+                .expect("the text fitted in one column before"),
         }
     }
 
@@ -404,5 +555,31 @@ pub(crate) fn invalid(plan: &ColumnPlan, value: &[u8], kind: ParseKind) -> Error
         value: String::from_utf8_lossy(value).into_owned(),
         kind,
         location: Box::default(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use arrow::array::StringArray;
+
+    #[test]
+    fn kept_rows_do_not_hold_on_to_a_large_undone_document() {
+        let text = |values: &[&str]| -> ArrayRef { Arc::new(StringArray::from(values.to_vec())) };
+
+        // Mostly rows to keep: they stay where they are.
+        let mut kept = Kept::default();
+        assert!(kept.cut(&text(&["aaaa", "bbbb", "x"]), 2).is_none());
+        assert_eq!((kept.rows(), kept.text_bytes()), (2, 8));
+        let all = kept.join(text(&["c"])).unwrap();
+        assert_eq!(all.as_ref(), text(&["aaaa", "bbbb", "c"]).as_ref());
+        // Used up, for the next batch.
+        assert_eq!((kept.rows(), kept.text_bytes()), (0, 0));
+
+        // Mostly undone, by the number of rows or by the length of the text.
+        assert!(kept.cut(&text(&["aa", "b", "c"]), 1).is_some());
+        assert!(kept.cut(&text(&["a", "b", "long text"]), 2).is_some());
+        assert!(kept.cut(&text(&["a"]), 0).is_none());
+        assert_eq!(kept.rows(), 0);
     }
 }
