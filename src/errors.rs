@@ -365,7 +365,7 @@ pub enum ConfigIssue {
         /// The name claimed by more than one table.
         name: String,
     },
-    /// Two tables name the same element. The path registry stores a single
+    /// Two tables name the same element. The path tree stores a single
     /// table per path node, so the earlier table would silently receive zero
     /// rows — rejected instead.
     DuplicateTablePath {

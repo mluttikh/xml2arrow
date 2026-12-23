@@ -45,7 +45,7 @@ pub struct ParserOptions {
     /// throughput improvement on representative workloads. The trade-off
     /// is that an opening/closing-tag mismatch (e.g. `<a>...</b>`) is no
     /// longer rejected; the parser will silently emit an `Event::End` and
-    /// our `PathTracker` will pop the top frame regardless, which can
+    /// the parser will close the innermost open element regardless, which can
     /// yield subtly wrong row counts. Only use when you trust the input
     /// to be well-formed (e.g. produced by your own pipeline).
     #[serde(default = "default_true")]
@@ -157,9 +157,9 @@ fn default_true() -> bool {
 }
 
 /// Splits an XML path into its segments using the same rules as the path
-/// registry: the leading `/` is ignored and empty segments (double or
+/// tree: the leading `/` is ignored and empty segments (double or
 /// trailing slashes) are skipped. Validation and runtime matching must agree
-/// on what a "path" is, so this mirrors `PathRegistry::get_or_create_path`.
+/// on what a "path" is, so this mirrors `lower_v1::steps`.
 pub(crate) fn path_segments(path: &str) -> impl DoubleEndedIterator<Item = &str> {
     path.trim_start_matches('/')
         .split('/')
@@ -195,7 +195,7 @@ pub(crate) fn path_is_under(descendant: &str, ancestor: &str) -> bool {
     path_segments(ancestor).all(|segment| descendant_segments.next() == Some(segment))
 }
 
-/// Returns true when two paths resolve to the same registry node, i.e. their
+/// Returns true when two paths resolve to the same path node, i.e. their
 /// normalized segment sequences are identical regardless of spelling
 /// ("/data", "data" and "/data/" are all the same path).
 pub(crate) fn paths_equal(a: &str, b: &str) -> bool {
@@ -276,7 +276,7 @@ impl Config {
     /// - `version` must be absent or `1`.
     /// - Table names must be non-empty and unique across the configuration.
     /// - Table `xml_path` values must be non-empty and unique (segment-wise):
-    ///   the path registry stores one table per path node, so a duplicate
+    ///   the path tree stores one table per path node, so a duplicate
     ///   would silently starve the earlier table of rows.
     /// - Field names must be non-empty and unique within each table.
     /// - Field `xml_path` values must be non-empty.
@@ -344,7 +344,7 @@ impl Config {
         }
         // Duplicate-path detection compares normalized segments so that
         // "/data", "data" and "/data/" — which all resolve to the same
-        // registry node — count as duplicates. A pairwise scan (rather than a
+        // path node — count as duplicates. A pairwise scan (rather than a
         // hash set of built keys) keeps `Parser::new` free of per-table
         // allocations; table counts are small.
         for earlier_table in &self.tables[..table_idx] {
@@ -1734,7 +1734,7 @@ tables:
 
     #[test]
     fn test_duplicate_table_xml_path_rejected() {
-        // The path registry stores one table per node; a duplicate path
+        // The path tree stores one table per node; a duplicate path
         // would silently starve the earlier table of rows.
         let config = Config {
             version: None,
@@ -1753,7 +1753,7 @@ tables:
 
     #[test]
     fn test_duplicate_table_xml_path_detected_across_spellings() {
-        // "/data", "data" and "/data/" all resolve to the same registry
+        // "/data", "data" and "/data/" all resolve to the same path
         // node, so they must count as duplicates regardless of spelling.
         let config = Config {
             version: None,

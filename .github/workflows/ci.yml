@@ -116,7 +116,7 @@ jobs:
 
   # --- Codegen gate ---
   #
-  # `handle_event` and `close_element` run once per XML event. When either stops
+  # `handle_event` and the engine steps it calls run once per XML event. When one stops
   # being inlined into the event pumps, every parse pays a call per event: a
   # past change that added only a few instructions to a helper pushed
   # `handle_event` past the inliner's cost limit and cost 6-7% across every
@@ -134,8 +134,8 @@ jobs:
       - name: Check that the hot functions emit no symbol
         run: |
           bin=$(ls -t target/release/deps/parse_benchmark-* | grep -v '\.d$' | head -1)
-          if nm -C "$bin" | grep -E 'xml_parser::(handle_event|close_element)'; then
-            echo "::error::handle_event or close_element is no longer inlined (symbols above)."
+          if nm -C "$bin" | grep -E 'xml_parser::(handle_event|open_element|close_element)|engine::Engine>?::(open|text|close)\b'; then
+            echo "::error::a per-event function is no longer inlined (symbols above)."
             echo "Move the growth into an #[inline(never)] / #[cold] helper; see AGENTS.md, Hot-path performance."
             exit 1
           fi
