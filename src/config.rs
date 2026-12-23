@@ -216,7 +216,34 @@ pub(crate) fn path_is_strictly_under(descendant: &str, ancestor: &str) -> bool {
     !paths_equal(descendant, ancestor) && path_is_under(descendant, ancestor)
 }
 
-/// The issue with a declared configuration version, if this release cannot read
+/// The YAML library counts a byte order mark as a column. The first key is then
+/// indented further than the second, which it takes for a new document.
+pub(crate) fn without_byte_order_mark(yaml: &[u8]) -> &[u8] {
+    yaml.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(yaml)
+}
+
+/// The version a YAML file declares, whatever that is, and even if the rest of
+/// it means nothing to a [`Config`]. `None` if there is none, or if the file is
+/// not a YAML map.
+fn declared_version(yaml: &[u8]) -> Option<yaml_serde::Value> {
+    #[derive(Deserialize)]
+    struct Declared {
+        #[serde(default)]
+        version: Option<yaml_serde::Value>,
+    }
+    yaml_serde::from_slice::<Declared>(without_byte_order_mark(yaml))
+        .ok()?
+        .version
+}
+
+/// Whether a file has to be read by the rules of version 1. That includes files
+/// that cannot be read at all, whose errors were always those of version 1.
+pub(crate) fn is_version_1(yaml: &[u8]) -> bool {
+    declared_version(yaml)
+        .is_none_or(|version| version.as_u64() == Some(1) || version.as_str() == Some("1"))
+}
+
+/// The issue with a declared configuration version, if a [`Config`] cannot hold
 /// it. A config without one is version 1.
 fn unsupported_version(version: Option<u32>) -> Option<ConfigIssue> {
     match version {
@@ -251,10 +278,11 @@ fn unsupported_version(version: Option<u32>) -> Option<ConfigIssue> {
 pub struct Config {
     /// The version of the configuration format the config is written in.
     ///
-    /// Absent, or `1`, is the only format this release reads. Any other
+    /// Absent, or `1`, is the only format a `Config` can hold. Any other
     /// version is rejected by [`Config::validate`], because its keys would
     /// otherwise be ignored and the document parsed under rules the author did
-    /// not choose.
+    /// not choose. A version 2 file is loaded with
+    /// [`Parser::from_yaml_file`](crate::Parser::from_yaml_file).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub version: Option<u32>,
     /// A vector of `TableConfig` structs, each defining a table to be extracted from the XML.
@@ -486,19 +514,15 @@ impl Config {
     /// A config for another version may lack a key this one requires, and then
     /// fails here before validation can look at its version. The version is the
     /// useful thing to report, so a failure reads it on its own first.
-    fn from_yaml_bytes(yaml: &[u8]) -> Result<Self> {
-        #[derive(Deserialize)]
-        struct DeclaredVersion {
-            #[serde(default)]
-            version: Option<u32>,
-        }
-
-        let config: Config = yaml_serde::from_slice(yaml).map_err(|error| {
-            yaml_serde::from_slice::<DeclaredVersion>(yaml)
-                .ok()
-                .and_then(|declared| unsupported_version(declared.version))
-                .map_or_else(|| Error::Yaml(error), Error::from)
-        })?;
+    pub(crate) fn from_yaml_bytes(yaml: &[u8]) -> Result<Self> {
+        let config: Config =
+            yaml_serde::from_slice(without_byte_order_mark(yaml)).map_err(|error| {
+                let version = declared_version(yaml).and_then(|version| match version.as_str() {
+                    Some("2-preview") => Some(2),
+                    _ => version.as_u64()?.try_into().ok(),
+                });
+                unsupported_version(version).map_or_else(|| Error::Yaml(error), Error::from)
+            })?;
         config.validate()?;
         Ok(config)
     }

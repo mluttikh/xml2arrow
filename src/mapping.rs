@@ -22,7 +22,8 @@ pub(crate) use path::{Name, Step, is_name};
 use path::Names;
 use problem::{At, Hint, Kind, Problem};
 
-use crate::errors::Error;
+use crate::config::without_byte_order_mark;
+use crate::errors::{ConfigProblem, Error};
 
 /// Why a file cannot be used.
 #[derive(Debug)]
@@ -34,6 +35,17 @@ pub(crate) enum Refused {
     Problems(Vec<Problem>),
 }
 
+impl From<Refused> for Error {
+    fn from(refused: Refused) -> Self {
+        match refused {
+            Refused::Unreadable(error) => error,
+            Refused::Problems(problems) => Error::ConfigProblems {
+                problems: problems.iter().map(ConfigProblem::new).collect(),
+            },
+        }
+    }
+}
+
 /// A checked version 2 file.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct Mapping {
@@ -42,9 +54,9 @@ pub(crate) struct Mapping {
 }
 
 impl Mapping {
-    pub fn from_yaml(yaml: &str) -> Result<Self, Refused> {
-        let file =
-            yaml_serde::from_str(yaml).map_err(|error| Refused::Unreadable(Error::Yaml(error)))?;
+    pub fn from_yaml(yaml: impl AsRef<[u8]>) -> Result<Self, Refused> {
+        let file = yaml_serde::from_slice(without_byte_order_mark(yaml.as_ref()))
+            .map_err(|error| Refused::Unreadable(Error::Yaml(error)))?;
         check::check(file).map_err(Refused::Problems)
     }
 }

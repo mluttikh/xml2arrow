@@ -10,6 +10,10 @@
 //!   [`Parser::parse`] (any `BufRead`), [`Parser::parse_slice`] (zero-copy
 //!   over bytes), or [`Parser::parse_batches`] to stream batches instead of
 //!   collecting them.
+//! - [`Parser::from_yaml_file`] and [`Parser::from_yaml_str`] load a config
+//!   written in YAML without a [`Config`] in between. They also read the preview of
+//!   version 2 of the format, described in
+//!   [`docs/config-v2.md`](https://github.com/mluttikh/xml2arrow/blob/main/docs/config-v2.md).
 //! - [`Parser::session`] reads many documents into one set of tables, which for
 //!   small documents is several times faster than parsing each on its own.
 //! - The [`config`] module documents the mapping from XML paths to tables and
@@ -43,10 +47,7 @@ mod describe;
 mod diff;
 mod engine;
 mod lower_v1;
-#[cfg_attr(not(test), allow(dead_code))]
 mod lower_v2;
-// Nothing uses it outside the tests until it can be turned into a plan.
-#[cfg_attr(not(test), expect(dead_code))]
 mod mapping;
 #[cfg_attr(not(test), expect(dead_code))]
 mod migrate;

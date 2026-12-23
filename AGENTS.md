@@ -146,6 +146,9 @@ later config format can spell them with another key. Read them through
   every bug fix adds an end-to-end repro there** in addition to unit tests.
 - Config validation tests live in `src/config.rs`; error-mapping tests in
   `src/errors.rs`.
+- `tests/config_v2.rs` covers loading version 2 configs, and runs the examples in
+  `docs/config-v2.md`, which is the reference for users: a change to the format
+  changes it too.
 - `tests/random_corpus.rs` holds 2,000 generated configs to recorded outcomes,
   error text included. A change there is a change in behavior: re-record it
   (see its module docs) only if that is the intent. It also holds sessions to
@@ -209,8 +212,7 @@ cargo bench --bench parse_benchmark -- --baseline before 'parse_(tiny|small|wide
   that knows them.**
 - `src/mapping.rs`, `src/mapping/` — version 2 of the config format: reads a file
   and checks it. **All version 2 validation lives here**, in `check.rs`.
-- `src/lower_v2.rs` — a checked version 2 file, as a plan. Only tests can use it
-  so far. `src/lower_v2/paths.rs` makes one state machine of all its paths, so
+- `src/lower_v2.rs` — a checked version 2 file, as a plan. `src/lower_v2/paths.rs` makes one state machine of all its paths, so
   that an element is one lookup with wildcards too. `src/lower_v2/oracle.rs`
   holds the engine against a second, simple implementation of the rules on random
   configs; after a change to them, run it with a few dozen values of
