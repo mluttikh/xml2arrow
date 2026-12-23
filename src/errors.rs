@@ -198,6 +198,16 @@ pub enum Error {
         /// Where in the document, and in the output, the row ended.
         location: Box<ErrorLocation>,
     },
+    /// A `Utf8` column would hold more than 2 GiB of text, the most Arrow can
+    /// address in one. Read a document this large with `Parser::parse_batches`.
+    /// In a [`Session`](crate::Session), [`Session::take`](crate::Session::take)
+    /// makes room, and the document can then be parsed again.
+    ColumnTooLarge {
+        /// The table the column is in.
+        table: Arc<str>,
+        /// The field whose column is full.
+        field: Arc<str>,
+    },
     /// A table's per-scope row counter passed `u32::MAX`, the largest value a
     /// `<level>` index column can hold. Continuing would silently wrap the
     /// foreign keys of every subsequent child row, so the parse fails
@@ -549,6 +559,10 @@ impl fmt::Display for Error {
                 f,
                 "Truncated document: input ended with {open_elements} element(s) still open; the rows parsed so far are incomplete and were discarded (set parser_options.allow_truncated_input to accept them)"
             ),
+            Error::ColumnTooLarge { table, field } => write!(
+                f,
+                "Field '{field}' of table '{table}' has more text than the 2 GiB an Arrow Utf8 column can hold; read the document in batches, or take the tables out of the session more often"
+            ),
             Error::RowIndexOverflow { table } => write!(
                 f,
                 "Table '{table}' exceeded {} rows in a single scope; UInt32 <level> index columns cannot link further child rows",
@@ -754,6 +768,7 @@ impl From<Error> for PyErr {
             // than a value that failed to decode, so it belongs with the
             // parsing exceptions.
             e @ Error::ValueTooLarge { .. } => XmlParsingError::new_err(e.to_string()),
+            e @ Error::ColumnTooLarge { .. } => XmlParsingError::new_err(e.to_string()),
             e @ Error::RowIndexOverflow { .. } => ParseError::new_err(e.to_string()),
             // A document-wellformedness failure, not a value-decoding one, so
             // it belongs with the parsing exceptions rather than `ParseError`.
@@ -808,6 +823,7 @@ mod tests {
             | Error::MissingRequiredField { .. }
             | Error::UnmatchedFields { .. }
             | Error::ValueTooLarge { .. }
+            | Error::ColumnTooLarge { .. }
             | Error::RowIndexOverflow { .. }
             | Error::TruncatedInput { .. }
             | Error::UnsupportedConversion { .. }
@@ -947,6 +963,10 @@ mod tests {
                     row: Some(3),
                     position: None,
                 }),
+            },
+            Error::ColumnTooLarge {
+                table: Arc::from("t"),
+                field: Arc::from("f"),
             },
             Error::RowIndexOverflow {
                 table: Arc::from("t"),

@@ -231,6 +231,43 @@ allocates fresh Arrow builders, so batches from one document never leak into the
 next. The amortization matters most for small documents, where setup would
 otherwise dominate; for a single large file the win is negligible.
 
+#### Many documents in one set of tables
+
+A `Session` adds the rows of every document to the same tables. For small
+documents that is several times faster than parsing each on its own, because
+setting up the tables costs more than reading the XML, and there is only one
+batch per table at the end:
+
+```rust
+use xml2arrow::{Config, Parser, SessionOptions};
+
+let parser = Parser::new(&Config::from_yaml_file("config.yaml")?)?;
+let options = SessionOptions::default().with_document_column("document");
+let mut session = parser.session(options)?;
+
+for path in &xml_files {
+    let xml = std::fs::read(path)?;
+    if let Err(e) = session.parse_slice(&xml) {
+        eprintln!("skipped {}: {e}", path.display());
+    }
+}
+let record_batches = session.finish()?;
+```
+
+- **Document numbers.** The `<level>` columns start again in every document, so
+  a join needs to know the document too. `with_document_column("document")` puts
+  a `UInt32` column `<document>` in front of every table. It counts the calls
+  from 0, so the rows numbered `n` come from `xml_files[n]`. Without the option,
+  the tables look as they do from `parser.parse`.
+- **A document that fails** leaves no rows behind. You get its error, and the
+  session goes on with the next one. Its number is not used again.
+- **Writing in parts.** `session.take()` returns the tables so far and continues
+  with empty ones. Until then they stay in memory. If a text column reaches the
+  2 GiB that Arrow can hold, the document that did not fit fails with
+  `Error::ColumnTooLarge`; call `take()` and parse it again.
+- **`error_on_unmatched_fields`** is checked by `finish()`, over all documents
+  that parsed: a field has to match in one of them, not in each.
+
 #### Checking a configuration
 
 Some configurations load and run but cannot do what they look like they do: a
@@ -588,7 +625,8 @@ already in memory.
 
 For workloads that parse many small documents with the same config, reuse a
 single `Parser` (see [Reusing a parser across many documents](#reusing-a-parser-across-many-documents))
-to amortize config validation and path-trie construction across calls.
+to amortize config validation and path-trie construction across calls, or read
+them all in one [session](#many-documents-in-one-set-of-tables).
 
 Benchmarks were measured on an Apple M1 Pro using [Criterion.rs](https://github.com/bheisler/criterion.rs):
 
