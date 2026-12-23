@@ -11,11 +11,14 @@ use std::sync::Arc;
 
 use arrow::array::{ArrayRef, UInt32Builder, UInt64Builder};
 
-use super::cell::{Cell, Refusal};
+use super::cell::{At, Cell, Refusal};
 use super::{Engine, Index};
 use crate::columns::{Column, missing, value_too_large};
 use crate::errors::{Error, ParseKind, Result};
-use crate::plan::{Actions, CellRules, ColumnPlan, MappedPlan, Missing, NodeId, NumberPlan};
+use crate::plan::{
+    Actions, CellRules, Choice, ColumnPlan, From, MappedPlan, Missing, NodeId, NumberPlan, Plan,
+    Take,
+};
 
 /// What only the version 2 rules need to keep.
 pub(super) struct Mapped {
@@ -25,9 +28,11 @@ pub(super) struct Mapped {
     counters: Vec<Counter>,
     /// The number columns of each table, aligned with `MappedTable::numbers`.
     numbers: Vec<Vec<Numbers>>,
+    /// The number of open rows of each table. They lie inside each other.
+    open_rows: Vec<usize>,
     /// Columns that take all text inside an element that is open, one entry for
     /// each such element.
-    whole: Vec<usize>,
+    whole: Vec<(usize, At)>,
     /// Tables that reached a batch limit in the same step as
     /// `Engine::full_table`.
     pub more_full_tables: Vec<usize>,
@@ -38,8 +43,8 @@ pub(super) struct Mapped {
 struct Counter {
     /// For the next row.
     next: u64,
-    /// Of the row that is open.
-    open: u64,
+    /// Of the rows that are open, outermost first.
+    open: Vec<u64>,
     /// `next` when the document began.
     before_document: u64,
 }
@@ -67,6 +72,7 @@ impl Mapped {
                 .iter()
                 .map(|table| table.numbers.iter().map(column).collect())
                 .collect(),
+            open_rows: vec![0; plan.tables.len()],
             whole: Vec::new(),
             more_full_tables: Vec::new(),
         }
@@ -82,7 +88,9 @@ impl Mapped {
                 counter.next = 0;
             }
             counter.before_document = counter.next;
+            counter.open.clear();
         }
+        self.open_rows.fill(0);
         self.whole.clear();
     }
 
@@ -136,7 +144,7 @@ impl Engine {
     /// Comes before the first element. The rows of `rows: /` start here.
     pub fn start_document_mapped(&mut self) {
         let (plan, state) = mapped!(self);
-        state.start_rows(&plan.actions[NodeId::ROOT.index()]);
+        state.start_rows(&plan.actions[NodeId::ROOT.index()], &self.plan);
     }
 
     /// The document is complete, or a stop path ended it: also then the rows of
@@ -145,26 +153,39 @@ impl Engine {
         self.end_rows(NodeId::ROOT)
     }
 
-    /// See [`Engine::open`].
+    /// Where an element called `name` leads. That can be a choice, for which its
+    /// attributes have to be looked at first.
     #[inline(always)]
-    pub fn open_mapped(&mut self, name: &[u8]) -> Result<bool> {
-        let outer = self.current;
-        self.parents.push(outer);
-        let child = match self.plan.node(outer) {
-            Some(node) => {
-                let (plan, _) = mapped!(self);
-                if let Some(column) = plan.actions[outer.index()].plain {
-                    return Err(self.markup_in_plain_text(column, name));
-                }
-                node.children.get(name)
-            }
-            None => None,
+    pub fn find_mapped(&self, name: &[u8]) -> Result<NodeId> {
+        let Some(node) = self.plan.node(self.current) else {
+            return Ok(NodeId::UNKNOWN);
         };
-        let Some(id) = child else {
-            self.current = NodeId::UNKNOWN;
+        let Some(plan) = &self.plan.mapped else {
+            return Ok(NodeId::UNKNOWN);
+        };
+        let actions = &plan.actions[self.current.index()];
+        if let Some(column) = actions.plain {
+            return Err(self.markup_in_plain_text(column, name));
+        }
+        Ok(node.children.get(name).unwrap_or(actions.other))
+    }
+
+    #[inline]
+    pub fn choice_mapped(&self, id: NodeId) -> Option<&Choice> {
+        let index = id.as_choice()?;
+        self.plan.mapped.as_ref()?.choices.get(index)
+    }
+
+    /// An element opens, at a node. Returns whether its attributes are needed;
+    /// if so, they come next.
+    #[inline(always)]
+    pub fn open_mapped(&mut self, id: NodeId) -> Result<bool> {
+        self.parents.push(self.current);
+        self.current = id;
+        let Some(node) = self.plan.node(id) else {
             return Ok(false);
         };
-        self.current = id;
+        let depth = self.parents.len();
         let (plan, state) = mapped!(self);
         let actions = &plan.actions[id.index()];
         for &(column, scope) in &actions.forgets {
@@ -173,26 +194,35 @@ impl Engine {
         for &counter in &actions.restarts {
             state.counters[counter].next = 0;
         }
-        state.start_rows(actions);
-        for &(column, scope) in &actions.takes {
+        if !actions.rows.is_empty() || !actions.counts.is_empty() {
+            state.start_rows(actions, &self.plan);
+        }
+        for &take in &actions.takes {
+            let (column, at) = (take.column, state.at(take));
             self.columns[column].matched = true;
-            if let Err(refusal) = state.cells[column].begin_element(scope, &plan.rules[column]) {
-                return Err(self.refused(column, &refusal));
+            let (cell, rules) = (&mut state.cells[column], &plan.rules[column]);
+            if let Err(refusal) = cell.begin_element(at, depth, rules) {
+                return Err(self.refused(column, at, &refusal));
             }
         }
-        state.whole.extend_from_slice(&actions.whole);
-        Ok(!self.plan.nodes[id.index()].attributes.is_empty())
+        for &take in &actions.whole {
+            state.whole.push((take.column, state.at(take)));
+        }
+        Ok(!node.attributes.is_empty())
     }
 
     /// An attribute found with [`Engine::attribute`]. Its value comes next, in
     /// one or more pieces.
     #[inline]
     pub fn begin_attribute_mapped(&mut self, attribute: NodeId) -> Result<()> {
+        let depth = self.parents.len();
         let (plan, state) = mapped!(self);
-        for &(column, scope) in &plan.actions[attribute.index()].takes {
+        for &take in &plan.actions[attribute.index()].takes {
+            let (column, at) = (take.column, state.at(take));
             self.columns[column].matched = true;
-            if let Err(refusal) = state.cells[column].begin_attribute(scope, &plan.rules[column]) {
-                return Err(self.refused(column, &refusal));
+            let (cell, rules) = (&mut state.cells[column], &plan.rules[column]);
+            if let Err(refusal) = cell.begin_attribute(at, depth, rules) {
+                return Err(self.refused(column, at, &refusal));
             }
         }
         Ok(())
@@ -206,9 +236,11 @@ impl Engine {
         literal: bool,
     ) -> Result<()> {
         let (plan, state) = mapped!(self);
-        for &(column, _) in &plan.actions[attribute.index()].takes {
-            if let Err(refusal) = state.cells[column].push(piece, literal, &plan.rules[column]) {
-                return Err(self.refused(column, &refusal));
+        for &take in &plan.actions[attribute.index()].takes {
+            let (column, at) = (take.column, state.at(take));
+            let (cell, rules) = (&mut state.cells[column], &plan.rules[column]);
+            if let Err(refusal) = cell.push(at, piece, literal, rules) {
+                return Err(self.refused(column, at, &refusal));
             }
         }
         Ok(())
@@ -218,14 +250,19 @@ impl Engine {
     #[inline(always)]
     pub fn text_mapped(&mut self, piece: &[u8], literal: bool) -> Result<()> {
         let (plan, state) = mapped!(self);
-        let own = match plan.actions.get(self.current.index()) {
-            Some(actions) => actions.text.as_slice(),
-            None => &[],
-        };
-        for &column in own.iter().chain(&state.whole) {
-            if let Err(refusal) = state.cells[column].push_text(piece, literal, &plan.rules[column])
-            {
-                return Err(self.refused(column, &refusal));
+        if let Some(actions) = plan.actions.get(self.current.index()) {
+            for &take in &actions.text {
+                let (column, at) = (take.column, state.at(take));
+                let (cell, rules) = (&mut state.cells[column], &plan.rules[column]);
+                if let Err(refusal) = cell.push_text(at, piece, literal, rules) {
+                    return Err(self.refused(column, at, &refusal));
+                }
+            }
+        }
+        for &(column, at) in &state.whole {
+            let (cell, rules) = (&mut state.cells[column], &plan.rules[column]);
+            if let Err(refusal) = cell.push_text(at, piece, literal, rules) {
+                return Err(self.refused(column, at, &refusal));
             }
         }
         Ok(())
@@ -244,6 +281,10 @@ impl Engine {
         let stops = node.stops;
         let (plan, state) = mapped!(self);
         let actions = &plan.actions[closed.index()];
+        for &take in &actions.takes {
+            let at = state.at(take);
+            state.cells[take.column].end_element(at);
+        }
         state
             .whole
             .truncate(state.whole.len() - actions.whole.len());
@@ -251,10 +292,12 @@ impl Engine {
         for &(column, scope) in &actions.forgets {
             state.cells[column].forget(scope);
         }
-        if !actions.rows.is_empty() {
+        if !actions.rows.is_empty() || !actions.counts.is_empty() {
             self.end_rows(closed)?;
         }
         if stops {
+            let (plan, state) = mapped!(self);
+            state.drop_open_rows(&plan.actions[NodeId::ROOT.index()]);
             self.end_document_mapped()?;
         }
         Ok(stops)
@@ -262,40 +305,62 @@ impl Engine {
 
     /// Whether a reference in the text here would be part of a value.
     #[inline]
-    pub fn is_reading_text_mapped(&mut self) -> bool {
+    pub fn is_reading_text_mapped(&self) -> bool {
         self.first_reader().is_some()
     }
 
-    fn first_reader(&mut self) -> Option<usize> {
-        let (plan, state) = mapped!(self);
-        let own = plan.actions.get(self.current.index());
+    fn first_reader(&self) -> Option<usize> {
+        let own = self.plan.mapped.as_ref()?.actions.get(self.current.index());
         let own = own.and_then(|actions| actions.text.first());
-        own.or(state.whole.first()).copied()
+        let whole = || {
+            self.mapped
+                .as_ref()?
+                .whole
+                .first()
+                .map(|(column, _)| *column)
+        };
+        own.map(|take| take.column).or_else(whole)
     }
 
     fn end_rows(&mut self, node: NodeId) -> Result<()> {
         // Several tables may have the same `rows`.
         let mut done = 0;
         while let Some(&table) = mapped!(self).0.actions[node.index()].rows.get(done) {
-            self.end_row_mapped(table)?;
+            self.end_row_mapped(table, node)?;
             done += 1;
+        }
+        let (plan, state) = mapped!(self);
+        let actions = &plan.actions[node.index()];
+        for &table in &actions.rows {
+            state.open_rows[table] -= 1;
+        }
+        for &counter in &actions.counts {
+            state.counters[counter].open.pop();
         }
         Ok(())
     }
 
-    fn end_row_mapped(&mut self, table: usize) -> Result<()> {
+    fn end_row_mapped(&mut self, table: usize, node: NodeId) -> Result<()> {
         let table_plan = &self.plan.tables[table];
         if !table_plan.is_structural {
             if self.tables[table].bytes_in_batch > self.max_text_bytes / 2 {
                 self.check_text_fits_mapped(table)?;
             }
             let (plan, state) = mapped!(self);
+            let counts = &plan.actions[node.index()].counts;
             let number_plans = &plan.tables[table].numbers;
             for (numbers, number_plan) in state.numbers[table].iter_mut().zip(number_plans) {
-                let row = state.counters[number_plan.counter].open;
+                let open = &state.counters[number_plan.counter].open;
                 match numbers {
-                    Numbers::Key(index) => index.rows.append_value(row),
-                    Numbers::Position(index) => match u32::try_from(row) {
+                    Numbers::Key(index) if number_plan.is_parent => {
+                        // The innermost may be this very element.
+                        let own = usize::from(counts.contains(&number_plan.counter));
+                        index
+                            .rows
+                            .append_option(open.iter().rev().nth(own).copied());
+                    }
+                    Numbers::Key(index) => index.rows.append_value(innermost(open)),
+                    Numbers::Position(index) => match u32::try_from(innermost(open)) {
                         Ok(row) => index.rows.append_value(row),
                         Err(_) => {
                             let of = plan.counters[number_plan.counter].table;
@@ -305,11 +370,12 @@ impl Engine {
                 }
             }
             let rows = &mut self.tables[table];
+            let row = state.open_rows[table] - 1;
             let mut bytes = 0;
             for index in table_plan.columns.clone() {
                 let column_plan = &self.plan.columns[index];
                 let (column, cell) = (&mut self.columns[index], &mut state.cells[index]);
-                bytes += append(column, cell, column_plan, &plan.rules[index])
+                bytes += append(column, cell, row, column_plan, &plan.rules[index])
                     .map_err(|error| error.with_row(rows.row))?;
             }
             rows.rows_in_batch += 1;
@@ -331,13 +397,18 @@ impl Engine {
 
     #[cold]
     #[inline(never)]
-    fn refused(&self, column: usize, refusal: &Refusal) -> Error {
+    fn refused(&self, column: usize, at: At, refusal: &Refusal) -> Error {
         let kind = match refusal {
             Refusal::Repeat => ParseKind::DuplicateValue,
             Refusal::Late => ParseKind::LateValue,
         };
         let mapped = self.mapped.as_ref().expect("only called with cells");
-        self.mid_row_error(column, &mapped.cells[column].value, kind)
+        let row = match at {
+            At::Row(row) => row,
+            At::Outside(_) => 0,
+        };
+        let (value, _) = mapped.cells[column].value(row);
+        self.mid_row_error(column, value, kind)
     }
 
     #[cold]
@@ -349,7 +420,7 @@ impl Engine {
     /// See [`Engine::unresolved_reference`].
     #[cold]
     #[inline(never)]
-    pub fn unresolved_reference_mapped(&mut self, name: &[u8]) -> Result<()> {
+    pub fn unresolved_reference_mapped(&self, name: &[u8]) -> Result<()> {
         match self.first_reader() {
             Some(column) => Err(self.mid_row_error(column, name, ParseKind::UnresolvedEntity)),
             None => Ok(()),
@@ -369,7 +440,8 @@ impl Engine {
                 Missing::Default(default) => default.text.len(),
                 Missing::Null | Missing::Error => 0,
             };
-            let more = state.cells[index].value.len().max(default);
+            let (value, _) = state.cells[index].value(state.open_rows[table] - 1);
+            let more = value.len().max(default);
             if column.is_text() && column.text_bytes() + more > self.max_text_bytes {
                 return Err(Error::ColumnTooLarge {
                     table: Arc::clone(&table_plan.name),
@@ -382,14 +454,48 @@ impl Engine {
 }
 
 impl Mapped {
-    #[inline]
-    fn start_rows(&mut self, actions: &Actions) {
+    fn start_rows(&mut self, actions: &Actions, plan: &Plan) {
         for &counter in &actions.counts {
             let counter = &mut self.counters[counter];
-            counter.open = counter.next;
+            counter.open.push(counter.next);
             counter.next += 1;
         }
+        for &table in &actions.rows {
+            self.open_rows[table] += 1;
+            if self.open_rows[table] > 1 {
+                for column in plan.tables[table].columns.clone() {
+                    self.cells[column].make_room(self.open_rows[table]);
+                }
+            }
+        }
     }
+
+    /// A stop path ended the document. Rows that are still open are not written,
+    /// except for that of the document, which is the outermost.
+    fn drop_open_rows(&mut self, document: &Actions) {
+        for &table in &document.rows {
+            self.open_rows[table] = 1;
+        }
+        for &counter in &document.counts {
+            self.counters[counter].open.truncate(1);
+        }
+    }
+
+    /// Which value of its column something is for.
+    #[inline]
+    fn at(&self, take: Take) -> At {
+        match take.from {
+            // A place in a row is only ever met while one is open.
+            From::Row(table) => At::Row(self.open_rows[table] - 1),
+            From::Outside(scope) => At::Outside(scope),
+        }
+    }
+}
+
+/// A row only asks for the number of one that it surely lies in.
+#[inline]
+fn innermost(open: &[u64]) -> u64 {
+    *open.last().expect("checked when the config was loaded")
 }
 
 /// Adds the row's value to the column, and returns its length.
@@ -397,16 +503,17 @@ impl Mapped {
 fn append(
     column: &mut Column,
     cell: &mut Cell,
+    row: usize,
     plan: &ColumnPlan,
     rules: &CellRules,
 ) -> Result<usize> {
-    if cell.too_large {
+    let (value, too_large) = cell.value(row);
+    if too_large {
         return Err(value_too_large(plan, rules.max_value_bytes));
     }
-    let value = cell.value.as_slice();
     // Text tells an absent element from an empty one, other types do not.
     let is_absent = match rules.is_text {
-        true => !cell.is_present(),
+        true => !cell.is_present(row),
         false => value.trim_ascii().is_empty(),
     };
     let mut length = value.len();
@@ -428,6 +535,6 @@ fn append(
             }
         }
     }
-    cell.end_row(is_absent);
+    cell.end_row(row, is_absent);
     Ok(length)
 }

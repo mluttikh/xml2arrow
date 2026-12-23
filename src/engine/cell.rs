@@ -1,51 +1,64 @@
-//! The value a column is collecting, under the version 2 rules.
+//! The values a column is collecting, under the version 2 rules.
 //!
-//! Version 1 keeps this in [`Column`](crate::columns::Column). Here a value can
-//! also come from outside the row, and then stays for the rows after it.
+//! Version 1 keeps one value, in [`Column`](crate::columns::Column). Here there
+//! can be more: rows of one table can lie inside each other, and each open row
+//! has its own. A value from outside the rows is shared by all of them.
 
 use crate::mapping::{OnRepeat, Whitespace};
 use crate::plan::CellRules;
 
-/// Which of the places outside the row a value comes from, as an index into
-/// [`Cell::scopes`]. `None` is the row itself.
-pub(crate) type Scope = Option<usize>;
-
-pub(super) struct Cell {
-    pub value: Vec<u8>,
-    /// Whether there is a value, which may be an empty one: `<![CDATA[]]>`.
-    pub has_value: bool,
-    /// Where the value came from, if there is one.
-    origin: Scope,
-    /// Whether a matching element or attribute occurred in the row.
-    present: bool,
-    /// One for each element that the column shares with its rows and reads
-    /// from, see `Place::shared`.
-    scopes: Vec<Outside>,
-    /// Where the element or attribute being read is.
-    scope: Scope,
-    /// The same for the last element, to return to after its attributes.
-    element_scope: Scope,
-    /// What to do with the text that comes in.
-    intake: Intake,
-    /// Whether an attribute was read last. If text follows, it is of the element
-    /// the attribute is on, which began before it.
-    after_attribute: bool,
-    /// Whitespace after the value so far. Only part of it if more follows.
-    held_whitespace: Vec<u8>,
-    /// A piece was refused because of `max_value_bytes`.
-    pub too_large: bool,
+/// Where a value is for.
+#[derive(Debug, Clone, Copy)]
+pub(super) enum At {
+    /// An open row of the column's table, counted from the outermost.
+    Row(usize),
+    /// The rows inside an element, as an index into `CellRules::scopes`.
+    Outside(usize),
 }
 
+pub(super) struct Cell {
+    /// One for each row that is open. Never fewer than there have been at once,
+    /// so that the buffers are used again.
+    rows: Vec<Reading>,
+    outside: Reading,
+    /// The scope that the value in `outside` came from.
+    origin: usize,
+    scopes: Vec<Scope>,
+}
+
+/// A value, which arrives in pieces.
+#[derive(Default)]
+struct Reading {
+    value: Vec<u8>,
+    /// Whether there is a value, which may be an empty one: `<![CDATA[]]>`.
+    has_value: bool,
+    /// Whether a matching element or attribute occurred in the row.
+    present: bool,
+    /// Whether a piece was refused because of `max_value_bytes`.
+    too_large: bool,
+    /// How deep the matching element lies that is open. 0 if there is none.
+    element: usize,
+    /// Whether an attribute was read last. If text follows, it is of the same
+    /// element.
+    after_attribute: bool,
+    /// What to do with the text that comes in.
+    intake: Intake,
+    /// Whitespace after the value so far. Only part of it if more follows.
+    held_whitespace: Vec<u8>,
+}
+
+/// What is known about an element that is shared with the rows.
 #[derive(Default, Clone)]
-struct Outside {
+struct Scope {
     /// Whether a matching element or attribute occurred.
     present: bool,
     /// Whether a row was written that would have needed the value.
     went_without: bool,
 }
 
-#[derive(PartialEq, Eq)]
+#[derive(Debug, Default, PartialEq, Eq)]
 enum Intake {
+    #[default]
     Add,
     /// `on_repeat: first`, and there is a value.
     Skip,
@@ -54,7 +67,9 @@ enum Intake {
     Replace,
     /// There is a value from an attribute of this same element, and no second
     /// one is allowed. An error unless the element turns out to be empty.
-    Refuse,
+    RefuseRepeat,
+    /// A row went without the value. An error unless it turns out to be empty.
+    RefuseLate,
 }
 
 /// Why a value cannot be taken.
@@ -64,112 +79,238 @@ pub(super) enum Refusal {
     Late,
 }
 
-impl CellRules {
-    /// Whether a value from the one place is there for longer than one from the
-    /// other. Both are open, so the one further out ends later.
-    fn outlives(&self, one: Scope, other: Scope) -> bool {
-        match (one, other) {
-            (None, _) => false,
-            (Some(_), None) => true,
-            (Some(one), Some(other)) => self.scopes[one] < self.scopes[other],
-        }
-    }
-}
-
 impl Cell {
     pub fn new(scopes: usize) -> Self {
         Self {
-            value: Vec::with_capacity(32),
-            has_value: false,
-            origin: None,
-            present: false,
-            scopes: vec![Outside::default(); scopes],
-            scope: None,
-            element_scope: None,
-            intake: Intake::Add,
-            after_attribute: false,
-            held_whitespace: Vec::new(),
-            too_large: false,
+            rows: vec![Reading::default()],
+            outside: Reading::default(),
+            origin: 0,
+            scopes: vec![Scope::default(); scopes],
         }
     }
+
+    /// Makes sure there is a place for so many open rows.
+    pub fn make_room(&mut self, rows: usize) {
+        if self.rows.len() < rows {
+            self.rows.resize_with(rows, Reading::default);
+        }
+    }
+
+    // From here to `is_present` everything runs once or more for each value. As
+    // calls, these small steps cost about 4% of a parse.
+    #[inline(always)]
+    fn reading(&mut self, at: At) -> &mut Reading {
+        match at {
+            At::Row(row) => &mut self.rows[row],
+            At::Outside(_) => &mut self.outside,
+        }
+    }
+
+    // --- Taking values in ---
 
     /// A matching element begins.
-    #[inline]
-    pub fn begin_element(&mut self, scope: Scope, rules: &CellRules) -> Result<(), Refusal> {
-        self.element_scope = scope;
-        self.begin(scope, rules)
-    }
-
-    #[inline]
-    fn begin(&mut self, scope: Scope, rules: &CellRules) -> Result<(), Refusal> {
-        self.intake = Intake::Add;
-        if self.has_value {
-            match rules.on_repeat {
-                OnRepeat::Error => return Err(Refusal::Repeat),
-                // Skipped, a value that lasts longer than the first would be
-                // missing in the rows after that.
-                OnRepeat::First if rules.outlives(scope, self.origin) => {
-                    return Err(Refusal::Repeat);
-                }
-                OnRepeat::First => self.intake = Intake::Skip,
-                OnRepeat::Last => self.intake = Intake::Replace,
-            }
+    #[inline(always)]
+    pub fn begin_element(
+        &mut self,
+        at: At,
+        depth: usize,
+        rules: &CellRules,
+    ) -> Result<(), Refusal> {
+        // Inside another one, `<title>a<title>b</title>c</title>`, there is no
+        // telling which is first and which is last.
+        if self.reading(at).element != 0 {
+            return Err(Refusal::Repeat);
         }
-        self.held_whitespace.clear();
-        self.after_attribute = false;
-        self.scope = scope;
-        match scope {
-            None => self.present = true,
-            Some(scope) => {
-                let outside = &mut self.scopes[scope];
-                // An empty element is a value to text. For other types it is
-                // late only if something is in it, which `store` finds out.
-                if outside.went_without && rules.is_text {
-                    return Err(Refusal::Late);
-                }
-                outside.present = true;
-            }
-        }
+        self.begin(at, rules)?;
+        let reading = self.reading(at);
+        reading.element = depth;
+        reading.after_attribute = false;
         Ok(())
     }
 
-    /// A matching attribute begins.
+    #[inline(always)]
+    pub fn end_element(&mut self, at: At) {
+        self.reading(at).element = 0;
+    }
+
+    /// A matching attribute begins, of an element at this depth.
     #[inline]
-    pub fn begin_attribute(&mut self, scope: Scope, rules: &CellRules) -> Result<(), Refusal> {
-        self.begin(scope, rules)?;
-        self.after_attribute = true;
+    pub fn begin_attribute(
+        &mut self,
+        at: At,
+        depth: usize,
+        rules: &CellRules,
+    ) -> Result<(), Refusal> {
+        // Those of the matching element itself come before all of its text.
+        let element = self.reading(at).element;
+        if element != 0 && element != depth {
+            return Err(Refusal::Repeat);
+        }
+        self.begin(at, rules)?;
+        self.reading(at).after_attribute = true;
         Ok(())
     }
 
-    /// [`Cell::push`] for the text of an element.
-    #[inline]
+    #[inline(always)]
+    fn begin(&mut self, at: At, rules: &CellRules) -> Result<(), Refusal> {
+        if let At::Outside(scope) = at {
+            let scope = &mut self.scopes[scope];
+            // An empty element is a value to text. For other types it is late
+            // only if something is in it.
+            if scope.went_without && rules.is_text {
+                return Err(Refusal::Late);
+            }
+            scope.present = true;
+        }
+        let intake = match self.intake(at, rules) {
+            Intake::RefuseRepeat => return Err(Refusal::Repeat),
+            intake => intake,
+        };
+        let reading = self.reading(at);
+        reading.present = true;
+        reading.intake = intake;
+        reading.held_whitespace.clear();
+        Ok(())
+    }
+
+    /// What `on_repeat` says about a value that begins now.
+    #[inline(always)]
+    fn intake(&self, at: At, rules: &CellRules) -> Intake {
+        let (has_value, lasts_longer) = match at {
+            At::Row(row) => (self.rows[row].has_value || self.outside.has_value, false),
+            At::Outside(scope) => {
+                if self.scopes[scope].went_without {
+                    return Intake::RefuseLate;
+                }
+                // Both are open, so the one further out ends later.
+                let outlives = || rules.scopes[scope] < rules.scopes[self.origin];
+                let has_value = self.outside.has_value;
+                (has_value, has_value && outlives())
+            }
+        };
+        match rules.on_repeat {
+            _ if !has_value => Intake::Add,
+            OnRepeat::Error => Intake::RefuseRepeat,
+            // Skipped, it would be missing in the rows after the first value.
+            OnRepeat::First if lasts_longer => Intake::RefuseRepeat,
+            OnRepeat::First => Intake::Skip,
+            OnRepeat::Last => Intake::Replace,
+        }
+    }
+
+    /// Text of an element. `literal` is false for text that was written as CDATA
+    /// or a reference, whose whitespace always counts.
+    #[inline(always)]
     pub fn push_text(
         &mut self,
+        at: At,
         piece: &[u8],
         literal: bool,
         rules: &CellRules,
     ) -> Result<(), Refusal> {
-        if self.after_attribute {
+        if self.reading(at).after_attribute {
             // `path: [price, price/@value]`. Both in one row are a repeat, but
             // only if both are filled.
-            self.after_attribute = false;
-            self.held_whitespace.clear();
-            self.scope = self.element_scope;
-            self.intake = match rules.on_repeat {
-                _ if !self.has_value => Intake::Add,
-                OnRepeat::Error => Intake::Refuse,
-                OnRepeat::First if rules.outlives(self.scope, self.origin) => Intake::Refuse,
-                OnRepeat::First => Intake::Skip,
-                OnRepeat::Last => Intake::Replace,
-            };
+            let intake = self.intake(at, rules);
+            let reading = self.reading(at);
+            reading.after_attribute = false;
+            reading.held_whitespace.clear();
+            reading.intake = intake;
         }
-        self.push(piece, literal, rules)
+        self.push(at, piece, literal, rules)
     }
 
-    /// A piece of the value. `literal` is false for text that was written as
-    /// CDATA or a reference, whose whitespace always counts.
+    /// A piece of a value.
+    #[inline(always)]
+    pub fn push(
+        &mut self,
+        at: At,
+        piece: &[u8],
+        literal: bool,
+        rules: &CellRules,
+    ) -> Result<(), Refusal> {
+        let reading = self.reading(at);
+        let had_value = reading.has_value;
+        reading.push(piece, literal, rules)?;
+        // Unless the value is an old one, which nothing was added to.
+        let is_new = reading.has_value && (!had_value || reading.intake == Intake::Add);
+        if let At::Outside(scope) = at
+            && is_new
+        {
+            self.origin = scope;
+        }
+        Ok(())
+    }
+
+    // --- Rows ---
+
+    /// The value of the open row, and whether it is too large.
+    #[inline(always)]
+    pub fn value(&self, row: usize) -> (&[u8], bool) {
+        let own = &self.rows[row];
+        let reading = match !own.has_value && self.outside.has_value {
+            true => &self.outside,
+            false => own,
+        };
+        (&reading.value, reading.too_large)
+    }
+
+    /// Whether the row has a matching element or attribute at all, with or
+    /// without text.
+    #[inline(always)]
+    pub fn is_present(&self, row: usize) -> bool {
+        self.rows[row].present || self.scopes.iter().any(|scope| scope.present)
+    }
+
+    /// The row is written. A value from outside it stays.
+    ///
+    /// `is_absent` says that nothing was found, so that a value that comes later
+    /// comes too late. A value that counts as missing for another reason, such
+    /// as `null_values`, was there in time.
+    #[inline(always)]
+    pub fn end_row(&mut self, row: usize, is_absent: bool) {
+        self.rows[row].reset();
+        if is_absent {
+            for scope in &mut self.scopes {
+                scope.went_without = true;
+            }
+        }
+    }
+
+    /// The element shared with the row starts or ends. What was found in it is
+    /// only for the rows in it. Both times, because rows of another kind can
+    /// lie between two of them, and these went without a value for good reason.
     #[inline]
-    pub fn push(&mut self, piece: &[u8], literal: bool, rules: &CellRules) -> Result<(), Refusal> {
+    pub fn forget(&mut self, scope: usize) {
+        self.scopes[scope] = Scope::default();
+        if self.origin == scope {
+            self.outside.reset();
+        }
+    }
+
+    pub fn begin_document(&mut self) {
+        for reading in &mut self.rows {
+            reading.reset();
+        }
+        self.outside.reset();
+        self.scopes.fill(Scope::default());
+    }
+}
+
+impl Reading {
+    fn reset(&mut self) {
+        self.value.clear();
+        self.has_value = false;
+        self.present = false;
+        self.too_large = false;
+        self.element = 0;
+        self.after_attribute = false;
+        self.intake = Intake::Add;
+        self.held_whitespace.clear();
+    }
+
+    #[inline(always)]
+    fn push(&mut self, piece: &[u8], literal: bool, rules: &CellRules) -> Result<(), Refusal> {
         if self.intake == Intake::Skip {
             return Ok(());
         }
@@ -186,7 +327,7 @@ impl Cell {
 
     /// Whether whitespace at this point is at the start of the value.
     fn is_at_start(&self) -> bool {
-        self.value.is_empty() || matches!(self.intake, Intake::Replace | Intake::Refuse)
+        (self.value.is_empty() || self.intake != Intake::Add) && self.held_whitespace.is_empty()
     }
 
     fn push_trimmed(&mut self, piece: &[u8], rules: &CellRules) -> Result<(), Refusal> {
@@ -221,21 +362,26 @@ impl Cell {
     /// Adds what is certainly part of the value.
     #[inline]
     fn store(&mut self, content: &[u8], rules: &CellRules) -> Result<(), Refusal> {
-        if let Some(scope) = self.scope
-            && self.scopes[scope].went_without
-        {
-            return Err(Refusal::Late);
+        let is_new = !self.has_value || self.intake != Intake::Add;
+        if is_new && !rules.is_text && content.trim_ascii().is_empty() {
+            // `<![CDATA[ ]]>` is a text, but not a number. It is only kept
+            // because `null_values` are compared with all of the value.
+            if self.held_whitespace.len() <= rules.max_value_bytes {
+                self.held_whitespace.extend_from_slice(content);
+            }
+            return Ok(());
         }
-        if self.intake == Intake::Refuse {
-            return Err(Refusal::Repeat);
-        }
-        if self.intake == Intake::Replace {
-            self.intake = Intake::Add;
-            self.value.clear();
-            self.too_large = false;
+        match self.intake {
+            Intake::Add | Intake::Skip => {}
+            Intake::RefuseRepeat => return Err(Refusal::Repeat),
+            Intake::RefuseLate => return Err(Refusal::Late),
+            Intake::Replace => {
+                self.intake = Intake::Add;
+                self.value.clear();
+                self.too_large = false;
+            }
         }
         self.has_value = true;
-        self.origin = self.scope;
         if content.is_empty() {
             // `<![CDATA[]]>`. The whitespace before it may still be the last.
             return Ok(());
@@ -249,56 +395,5 @@ impl Cell {
         self.value.append(&mut self.held_whitespace);
         self.value.extend_from_slice(content);
         Ok(())
-    }
-
-    /// Whether the row has a matching element or attribute at all, with or
-    /// without text.
-    #[inline]
-    pub fn is_present(&self) -> bool {
-        self.has_value || self.present || self.scopes.iter().any(|outside| outside.present)
-    }
-
-    /// Goes on to the next row. A value from outside this one stays.
-    ///
-    /// `is_absent` says that nothing was found, so that a value that comes later
-    /// comes too late. A value that counts as missing for another reason, such
-    /// as `null_values`, was there in time.
-    #[inline]
-    pub fn end_row(&mut self, is_absent: bool) {
-        if self.origin.is_none() {
-            self.value.clear();
-            self.has_value = false;
-            self.too_large = false;
-        }
-        self.present = false;
-        if is_absent {
-            for outside in &mut self.scopes {
-                outside.went_without = true;
-            }
-        }
-    }
-
-    /// The element shared with the row starts or ends. What was found in it is
-    /// only for the rows in it. Both times, because rows of another kind can
-    /// lie between two of them, and these went without a value for good reason.
-    #[inline]
-    pub fn forget(&mut self, scope: usize) {
-        self.scopes[scope] = Outside::default();
-        if self.origin == Some(scope) {
-            self.clear_value();
-        }
-    }
-
-    pub fn begin_document(&mut self) {
-        self.clear_value();
-        self.present = false;
-        self.scopes.fill(Outside::default());
-    }
-
-    fn clear_value(&mut self) {
-        self.value.clear();
-        self.has_value = false;
-        self.origin = None;
-        self.too_large = false;
     }
 }
