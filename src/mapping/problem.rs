@@ -169,9 +169,9 @@ impl fmt::Display for Problem {
                 write!(f, "Unknown key '{key}' in {at}; ")?;
                 match hint {
                     Hint::Meant(meant) => write!(f, "did you mean '{meant}'?"),
-                    Hint::Version1 => {
-                        f.write_str("that is version 1. Convert the file with 'xml2arrow migrate'")
-                    }
+                    Hint::Version1 => f.write_str(
+                        "that is version 1. The 'migrate' tool of xml2arrow converts a file",
+                    ),
                     Hint::Known(keys) => write!(f, "the keys here are {}", keys.join(", ")),
                 }
             }
