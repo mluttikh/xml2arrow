@@ -19,9 +19,11 @@ use std::sync::Arc;
 
 use arrow::datatypes::{DataType, Field, Schema};
 
-use crate::config::{Config, TableConfig};
+use crate::config::{Config, DType, TableConfig};
 use crate::mapping::{Scalar, Type};
-use crate::plan::{ColumnPlan, NodeId, Options, PathTree, Plan, TablePlan};
+use crate::plan::{
+    ColumnPlan, Missing, NodeId, NumberPlan, Options, PathTree, Plan, TablePlan, Whitespace,
+};
 
 /// Turns a validated config into a plan.
 pub(crate) fn lower(config: &Config) -> Plan {
@@ -50,7 +52,18 @@ pub(crate) fn lower(config: &Config) -> Plan {
                 path: field.path().to_string(),
                 table,
                 data_type: Type::One(Scalar::Plain(field.data_type)),
-                nullable: field.nullable,
+                // Missing text is an empty one, where a missing number is an error.
+                missing: match field.data_type {
+                    _ if field.nullable => Missing::Null,
+                    DType::Utf8 => Missing::Empty,
+                    _ => Missing::Error,
+                },
+                // `trim_text` is about text, and never about attributes.
+                whitespace: match config.parser_options.trim_text {
+                    true if !is_attribute(field.path()) => Whitespace::Trim,
+                    _ => Whitespace::Keep,
+                },
+                refuses_markup: false,
                 scale: field.scale,
                 offset: field.offset,
             });
@@ -83,8 +96,9 @@ pub(crate) fn lower(config: &Config) -> Plan {
         let parent = origin.parent.index();
         innermost[index] = opens[index].or(innermost[parent]);
         if !origin.is_attribute {
-            tree.nodes[index].restarts = opens[index];
-            tree.nodes[index].ends_row = opens[parent];
+            // Each table has the counter with its own number.
+            tree.nodes[index].restarts = opens[index].into_iter().collect();
+            tree.nodes[index].row = opens[parent];
         }
     }
 
@@ -115,15 +129,24 @@ pub(crate) fn lower(config: &Config) -> Plan {
         .iter()
         .zip(&scopes)
         .zip(outputs)
-        .map(|((table, scope), (schema, columns))| {
+        .enumerate()
+        .map(|(index, ((table, scope), (schema, columns)))| {
+            // Each table has the counter with its own number.
+            let position = |table| NumberPlan::Position {
+                table,
+                counter: table,
+            };
             let open = enclosing_tables(*scope, &opens, &tree);
             TablePlan {
                 name: Arc::from(table.name.as_str()),
                 path: table.scope().to_string(),
                 schema,
-                counters: (0..table.levels.len())
+                numbers: (0..table.levels.len())
                     .map(|level| open.get(level).copied())
+                    .map(|of| of.map_or(NumberPlan::Nothing, position))
                     .collect(),
+                order: Vec::new(),
+                error_counter: Some(index),
                 is_structural: columns.is_empty(),
                 columns,
             }
@@ -138,16 +161,24 @@ pub(crate) fn lower(config: &Config) -> Plan {
             check_end_names: options.validate_closing_tags,
             check_attributes: options.validate_attributes,
             strip_namespaces: options.strip_namespaces,
-            trim_text: options.trim_text,
+            trims_attributes: false,
             allow_truncated_input: options.allow_truncated_input,
             error_on_unmatched_fields: options.error_on_unmatched_fields,
+            checks_all_references: true,
             max_value_bytes: options.max_value_bytes.unwrap_or(usize::MAX),
             reads_attributes: config.requires_attribute_parsing(),
             has_stop_paths: !options.stop_at_paths.is_empty(),
         },
         nodes: tree.nodes,
-        mapped: None,
+        counters: (0..config.tables.len()).collect(),
+        extras: None,
     }
+}
+
+fn is_attribute(path: &str) -> bool {
+    steps(path)
+        .last()
+        .is_some_and(|step| step.starts_with(b"@"))
 }
 
 /// Leading, trailing and doubled slashes mean nothing.
@@ -188,6 +219,11 @@ fn schema(table: &TableConfig) -> Schema {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn position(table: usize) -> NumberPlan {
+        let counter = table;
+        NumberPlan::Position { table, counter }
+    }
     use crate::config_from_yaml;
     use crate::plan::Node;
 
@@ -226,12 +262,12 @@ tables:
     #[test]
     fn a_configured_child_of_a_scope_completes_a_row_of_it() {
         let plan = nested();
-        assert_eq!(node(&plan, "/data/item").ends_row, Some(0));
-        assert_eq!(node(&plan, "/data/item/sub/row").ends_row, Some(1));
+        assert_eq!(node(&plan, "/data/item").row, Some(0));
+        assert_eq!(node(&plan, "/data/item/sub/row").row, Some(1));
         // Deeper elements do not, and opening a scope makes no difference.
-        assert_eq!(node(&plan, "/data/item/v").ends_row, None);
-        assert_eq!(node(&plan, "/data/item/sub").ends_row, None);
-        assert_eq!(node(&plan, "/data").ends_row, None);
+        assert_eq!(node(&plan, "/data/item/v").row, None);
+        assert_eq!(node(&plan, "/data/item/sub").row, None);
+        assert_eq!(node(&plan, "/data").row, None);
     }
 
     #[test]
@@ -250,7 +286,7 @@ tables:
 "#
         ));
         let group = node(&plan, "/data/group");
-        assert_eq!((group.ends_row, group.restarts), (Some(0), Some(1)));
+        assert_eq!((group.row, &group.restarts[..]), (Some(0), &[1][..]));
     }
 
     #[test]
@@ -284,8 +320,11 @@ tables:
     #[test]
     fn levels_follow_the_open_tables_and_run_out() {
         let plan = nested();
-        assert_eq!(plan.tables[0].counters, [Some(0)]);
-        assert_eq!(plan.tables[1].counters, [Some(0), Some(1), None]);
+        assert_eq!(plan.tables[0].numbers, [position(0)]);
+        assert_eq!(
+            plan.tables[1].numbers,
+            [position(0), position(1), NumberPlan::Nothing]
+        );
     }
 
     #[test]
@@ -306,7 +345,7 @@ tables:
         let id = node(&plan, "/data/group/@id");
         assert_eq!(id.text[..], [1]);
         // Attributes come and go inside a start tag, so they complete nothing.
-        assert_eq!((id.ends_row, id.present.len()), (None, 0));
+        assert_eq!((id.row, id.present.len()), (None, 0));
         assert!(plan.options.reads_attributes);
     }
 
@@ -324,7 +363,7 @@ tables:
 "#
         ));
         let marker = node(&plan, "/data/marker");
-        assert_eq!((marker.stops, marker.ends_row), (true, Some(0)));
+        assert_eq!((marker.stops, marker.row), (true, Some(0)));
     }
 
     #[test]
@@ -341,11 +380,11 @@ tables:
             lower(&Config::from_yaml_str(&yaml).unwrap())
         };
         let open = config("[{name: title, xml_path: /report/title, data_type: Utf8}]");
-        assert_eq!(node(&open, "/report").ends_row, Some(0));
-        assert_eq!(open.tables[1].counters, [Some(1)]);
+        assert_eq!(node(&open, "/report").row, Some(0));
+        assert_eq!(open.tables[1].numbers, [position(1)]);
 
         let inert = config("[]");
-        assert_eq!(node(&inert, "/report").ends_row, None);
-        assert_eq!(inert.tables[1].counters, [Some(1)]);
+        assert_eq!(node(&inert, "/report").row, None);
+        assert_eq!(inert.tables[1].numbers, [position(1)]);
     }
 }

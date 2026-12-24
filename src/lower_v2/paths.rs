@@ -98,11 +98,13 @@ impl Is {
 /// A spot that is only reached if all of this holds.
 type Open = (Vec<Is>, Spot);
 
-/// What a path wants to happen at its end. Merged into [`Actions`].
+/// What a path wants to happen at its end. Merged into [`Node`] and [`Actions`].
 #[derive(Default)]
 pub(super) struct Marks {
     /// A table, and which of its `rows` this is.
     pub rows: Vec<(usize, usize)>,
+    /// See [`Node::restarts`].
+    pub node_restarts: Vec<usize>,
     pub counts: Vec<usize>,
     pub restarts: Vec<usize>,
     pub forgets: Vec<(usize, usize)>,
@@ -310,6 +312,7 @@ impl Compiler {
         self.check_size()?;
         let id = NodeId::new(self.nodes.len());
         let mut actions = Actions::default();
+        let mut restarts = Vec::new();
         let mut stops = false;
         let mut takes: Vec<&TakeMark> = Vec::new();
         for &spot in spots {
@@ -319,6 +322,7 @@ impl Compiler {
             extend_new(&mut actions.rows, &tables);
             extend_new(&mut actions.counts, &marks.counts);
             extend_new(&mut actions.restarts, &marks.restarts);
+            extend_new(&mut restarts, &marks.node_restarts);
             extend_new(&mut actions.forgets, &marks.forgets);
             stops |= marks.stops;
             for mark in &marks.takes {
@@ -337,14 +341,11 @@ impl Compiler {
             match mark.text {
                 None => {}
                 Some(Text::All) => actions.whole.push(mark.take),
-                Some(Text::Own) => actions.text.push(mark.take),
-                Some(Text::Plain) => {
-                    actions.text.push(mark.take);
-                    actions.plain.get_or_insert(mark.take.column);
-                }
+                Some(Text::Own | Text::Plain) => actions.text.push(mark.take),
             }
         }
         self.nodes.push(Node {
+            restarts: restarts.into_iter().collect(),
             stops,
             ..Node::default()
         });
@@ -404,7 +405,7 @@ impl Compiler {
             let to = self.choose(stay.clone(), edges, Self::node, 0)?;
             self.nodes[index].children.insert(&name, to);
         }
-        self.actions[index].other = self.choose(stay, any_name, Self::node, 0)?;
+        self.nodes[index].other = self.choose(stay, any_name, Self::node, 0)?;
         for (name, open) in attributes {
             let to = self.choose(Vec::new(), open, Self::attribute, 0)?;
             self.nodes[index].attributes.insert(&name, to);

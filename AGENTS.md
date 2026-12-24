@@ -63,7 +63,7 @@ Inside `process_xml_events`, `process_xml_events_slice`, `handle_event`, and
 - **NEVER** look anything up by string, other than an element or attribute name
   among the children of the current node; use `NodeId` and column indexing.
 - **NEVER** decide per event what a config already settles; decide it in
-  `lower_v1.rs` and put the answer on the node.
+  `lower_v1.rs` or `lower_v2.rs` and put the answer on the node.
 - Reuse buffers (`Column::value`, `Column::held_whitespace`).
 - Keep `handle_event` small: rare arms and error construction go into
   `#[inline(never)]` / `#[cold]` helpers (see `handle_general_ref`,
@@ -219,14 +219,14 @@ cargo bench --bench parse_benchmark -- --baseline before 'parse_(tiny|small|wide
   the loader, on every config that other tests load.
 - `src/lower_v2.rs` — a checked version 2 file, as a plan.
   `src/lower_v2/paths.rs` makes one state machine of all its paths, so that an
-  element is one lookup with wildcards too. `src/lower_v2/oracle.rs` holds the engine against a second, simple implementation of the rules on random
-  configs; after a change to them, run it with a few dozen values of
+  element is one lookup with wildcards too. `src/lower_v2/oracle.rs` holds the
+  engine against a second, simple implementation of the rules on random configs; after a change to them, run it with a few dozen values of
   `ORACLE_SEED`.
-- `src/engine/mapped.rs`, `src/engine/cell.rs` — the engine's steps under the
-  version 2 rules. The event loop is compiled separately for them (`MAPPED`), so
-  version 1 does not pay for them. Most columns are *simple* (`CellRules::is_simple`)
-  and take a short way there, which must give what the general one gives.
-  Performance critical.
+- `src/engine/extras.rs`, `src/engine/cell.rs` — what only some version 2 configs
+  need from the engine: rows inside each other, more than one value for a column,
+  conditions on attributes, namespaces. A plan asks for them with `Plan::extras`.
+  The event loop is compiled a second time with them (`EXTRAS`), so that all other
+  configs, of either version, do not pay for them. Performance critical.
 - `src/engine/namespaces.rs` — which prefix stands for which namespace of the
   config at this point in the document. Not asked for if no path names one.
 - `src/times.rs` — text to dates and times, strictly as XML Schema writes them.

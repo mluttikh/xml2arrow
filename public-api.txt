@@ -847,13 +847,13 @@ impl core::panic::unwind_safe::RefUnwindSafe for xml2arrow::config::ParserOption
 impl core::panic::unwind_safe::UnwindSafe for xml2arrow::config::ParserOptions
 pub struct xml2arrow::ReaderSource<R: alloc::io::buf_read::BufRead>
 impl<R: alloc::io::buf_read::BufRead> xml2arrow::EventSource for xml2arrow::ReaderSource<R>
-impl<R> core::marker::Freeze for xml2arrow::ReaderSource<R> where quick_xml::reader::Reader<LineReader<R>>: core::marker::Freeze
-impl<R> core::marker::Send for xml2arrow::ReaderSource<R> where quick_xml::reader::Reader<LineReader<R>>: core::marker::Send
-impl<R> core::marker::Sync for xml2arrow::ReaderSource<R> where quick_xml::reader::Reader<LineReader<R>>: core::marker::Sync
-impl<R> core::marker::Unpin for xml2arrow::ReaderSource<R> where quick_xml::reader::Reader<LineReader<R>>: core::marker::Unpin
-impl<R> core::marker::UnsafeUnpin for xml2arrow::ReaderSource<R> where quick_xml::reader::Reader<LineReader<R>>: core::marker::UnsafeUnpin
-impl<R> core::panic::unwind_safe::RefUnwindSafe for xml2arrow::ReaderSource<R> where quick_xml::reader::Reader<LineReader<R>>: core::panic::unwind_safe::RefUnwindSafe
-impl<R> core::panic::unwind_safe::UnwindSafe for xml2arrow::ReaderSource<R> where quick_xml::reader::Reader<LineReader<R>>: core::panic::unwind_safe::UnwindSafe
+impl<R> core::marker::Freeze for xml2arrow::ReaderSource<R> where quick_xml::reader::Reader<R>: core::marker::Freeze
+impl<R> core::marker::Send for xml2arrow::ReaderSource<R> where quick_xml::reader::Reader<R>: core::marker::Send
+impl<R> core::marker::Sync for xml2arrow::ReaderSource<R> where quick_xml::reader::Reader<R>: core::marker::Sync
+impl<R> core::marker::Unpin for xml2arrow::ReaderSource<R> where quick_xml::reader::Reader<R>: core::marker::Unpin
+impl<R> core::marker::UnsafeUnpin for xml2arrow::ReaderSource<R> where quick_xml::reader::Reader<R>: core::marker::UnsafeUnpin
+impl<R> core::panic::unwind_safe::RefUnwindSafe for xml2arrow::ReaderSource<R> where quick_xml::reader::Reader<R>: core::panic::unwind_safe::RefUnwindSafe
+impl<R> core::panic::unwind_safe::UnwindSafe for xml2arrow::ReaderSource<R> where quick_xml::reader::Reader<R>: core::panic::unwind_safe::UnwindSafe
 pub struct xml2arrow::Session
 impl xml2arrow::Session
 pub fn xml2arrow::Session::finish(self) -> xml2arrow::errors::Result<indexmap::map::IndexMap<alloc::string::String, arrow_array::record_batch::RecordBatch>>

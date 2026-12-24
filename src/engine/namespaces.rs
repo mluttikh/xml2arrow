@@ -1,9 +1,9 @@
 //! Which namespace a prefix stands for, at the current place in the document.
 //!
-//! A namespace is known by its number in [`MappedPlan::namespaces`], because the
+//! A namespace is known by its number in [`Extras::namespaces`], because the
 //! only question is which of the configured ones it is, if any.
 //!
-//! [`MappedPlan::namespaces`]: crate::plan::MappedPlan::namespaces
+//! [`Extras::namespaces`]: crate::plan::Extras::namespaces
 
 use std::sync::Arc;
 
