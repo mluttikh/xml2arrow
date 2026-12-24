@@ -723,25 +723,125 @@ tables:
         assert_eq!(outcome(&table("/r/g/a", column), xml), expected);
     }
 
+    /// With several kinds of row, each gets what it gets in a table of its own.
+    #[test]
+    fn kinds_of_row_do_not_get_the_values_of_others() {
+        let kinds = ["/r/g/a", "/r/b", "/r/g/b", "/r/*/a", "/r/h/*/a", "/r/g/h/b"];
+        let paths = [
+            "../@u",
+            "../../@u",
+            "../v",
+            "../v/@u",
+            "../*/v",
+            "../../v",
+            "../g/@u",
+            "/r/@u",
+            "/r/v",
+            "/r/g/@u",
+            "/r/*/@u",
+            "/r/g/v",
+            "/r/h/v",
+            "/r/*/v/@u",
+            "/r/g/h/@u",
+        ];
+        // Elements in random order, each with a value of its own.
+        let mut state = 7_u32;
+        let mut random = |below: u32| {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (state >> 16) % below
+        };
+        fn element(random: &mut impl FnMut(u32) -> u32, name: &str, depth: u32, xml: &mut String) {
+            let value = xml.len();
+            xml.push_str(&format!("<{name}"));
+            if random(2) == 0 {
+                xml.push_str(&format!(" u='{value}'"));
+            }
+            xml.push('>');
+            if name == "v" {
+                xml.push_str(&value.to_string());
+            } else if depth < 4 {
+                for _ in 0..random(5) {
+                    let name = ["g", "h", "a", "b", "v"][random(5) as usize];
+                    element(random, name, depth + 1, xml);
+                }
+            }
+            xml.push_str(&format!("</{name}>"));
+        }
+        let documents: Vec<String> = (0..30)
+            .map(|_| {
+                let mut xml = String::new();
+                element(&mut random, "r", 0, &mut xml);
+                xml
+            })
+            .collect();
+
+        let load = |rows: &str, path: &str| {
+            let columns = format!("n: {{info: byte}}, v: {{path: [{path}], nullable: true}}");
+            let mapping = Mapping::from_yaml(table(rows, &columns)).ok()?;
+            Some(Parser::from_mapping(&mapping).unwrap())
+        };
+        let read = |parser: &Parser, xml: &str| match parser.parse_slice(xml.as_bytes()) {
+            Ok(tables) => Some(show(&tables["t"])),
+            Err(_) => None,
+        };
+        let (mut loaded, mut refused, mut compared, mut with_values) = (0, 0, 0, 0);
+        let pairs = (paths.iter())
+            .enumerate()
+            .flat_map(|(i, a)| paths[i + 1..].iter().map(move |b| format!("'{a}', '{b}'")))
+            .chain(paths.iter().map(|path| format!("'{path}'")));
+        for path in pairs {
+            for first in kinds {
+                for second in kinds {
+                    // One element is not a row of both.
+                    let twice = ["/r/g/a", "/r/*/a"];
+                    if first == second || twice.contains(&first) && twice.contains(&second) {
+                        continue;
+                    }
+                    let (Some(one), Some(two)) = (load(first, &path), load(second, &path)) else {
+                        continue;
+                    };
+                    let Some(both) = load(&format!("['{first}', '{second}']"), &path) else {
+                        refused += 1;
+                        continue;
+                    };
+                    loaded += 1;
+                    for xml in &documents {
+                        let alone = (read(&one, xml), read(&two, xml));
+                        let (Some(one), Some(two)) = alone else {
+                            assert_eq!(read(&both, xml), None, "{first} {second} {path}\n{xml}");
+                            continue;
+                        };
+                        // A row in another one is written before it.
+                        let sorted = |rows: &str| {
+                            let rows = rows.split(';').filter(|row| !row.is_empty());
+                            let mut rows: Vec<String> = rows.map(str::to_string).collect();
+                            rows.sort();
+                            rows
+                        };
+                        let expected = sorted(&format!("{one};{two}"));
+                        let found = read(&both, xml).map(|rows| sorted(&rows));
+                        assert_eq!(
+                            found.as_ref(),
+                            Some(&expected),
+                            "{first} {second} {path}\n{xml}"
+                        );
+                        compared += 1;
+                        with_values += usize::from(expected.iter().any(|row| !row.ends_with('~')));
+                    }
+                }
+            }
+        }
+        assert!(
+            loaded > 100 && refused > 100 && compared > 1000 && with_values > 300,
+            "{loaded} {refused} {compared} {with_values}"
+        );
+    }
+
     #[test]
     fn different_kinds_of_row_have_different_surroundings() {
         let yaml = table("[/r/g/a, /r/h/b]", "u: {path: ../@u, nullable: true}");
         let xml = "<r><g u='1'><a/></g><h><b/></h><h u='2'><b/></h><g><a/></g></r>";
         assert_eq!(outcome(&yaml, xml), "1;~;2;~");
-        // The first value ends with `g`. Skipping the second one would leave the
-        // rows after `g` without it.
-        let column = "u: {path: [../@u, /r/g/@z], on_repeat: first, nullable: true}";
-        let yaml = table("[/r/g/a, /r/b]", column);
-        let xml = "<r><g u='1' z='2'><a/></g><b/></r>";
-        assert!(outcome(&yaml, xml).contains("Duplicate value"));
-        assert_eq!(outcome(&yaml, "<r><g z='2'><a/></g><b/></r>"), "2;2");
-        // The text lasts for all of `r`, the attribute on it only for `g`.
-        let column = |more: &str| format!("u: {{path: [/r/g/u, ../u/@i], nullable: true{more}}}");
-        let yaml = |more: &str| table("[/r/g/a, /r/b]", &column(more));
-        let xml = |i: &str| format!("<r><g><u i='{i}'>1</u><a/></g><b/></r>");
-        assert_eq!(outcome(&yaml(""), &xml("")), "1;1");
-        let first = outcome(&yaml(", on_repeat: first"), &xml("2"));
-        assert!(first.contains("Duplicate value"), "{first}");
         // A row elsewhere went without, which says nothing about this one.
         let yaml = table("[/r/g/a, /r/h/b]", "u: {path: ../u, nullable: true}");
         let xml = "<r><g><u>1</u><a/></g><h><b/></h><g><u>2</u><a/></g></r>";

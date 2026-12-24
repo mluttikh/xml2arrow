@@ -323,9 +323,10 @@ impl Compiler {
             stops |= marks.stops;
             for mark in &marks.takes {
                 // Several paths of a column can lead to one element, which is
-                // still one value. They then hold it equally long: a path that
-                // parts from the row's sooner cannot lead to the same place, or
-                // the config would not have loaded.
+                // still one value. They then hold it equally long, or the config
+                // would not have loaded: a path that parts from the row's sooner
+                // cannot lead to the same place, and the same goes for the paths
+                // of another kind of row in the shared element.
                 if takes.iter().all(|t| t.take.column != mark.take.column) {
                     takes.push(mark);
                 }

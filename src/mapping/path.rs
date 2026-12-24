@@ -83,6 +83,7 @@ pub(crate) enum PathProblem {
     TextAroundRow,
     MayLeadBack { row: String },
     PartsUnclearly { row: String },
+    ForOtherRows { row: String, other: String },
     AnyDepthNotHere,
 }
 
@@ -442,6 +443,11 @@ impl fmt::Display for PathProblem {
                 f,
                 "it leaves the row path '{row}' at a step that could still be the same element; \
                  use different names there, or different values for the same attribute"
+            ),
+            Self::ForOtherRows { row, other } => write!(
+                f,
+                "what it finds for a row at '{row}' would also be given to the rows near it at \
+                 '{other}', which look elsewhere; use one table for each kind of row"
             ),
             Self::AnyDepthNotHere => {
                 f.write_str("'**' could mean several elements, so it cannot be used here")
