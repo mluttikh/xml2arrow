@@ -99,8 +99,8 @@
           "pattern": "^/"
         },
         "info": {
-          "description": "Something about the row itself: the name of its element, the line it starts on, the byte offset of its start, or the number of the document in a session.",
-          "enum": ["element", "line", "byte", "document"]
+          "description": "Something about the row itself: the name of its element.",
+          "enum": ["element"]
         },
         "type": {
           "description": "The type of the column, 'string' if left out. A timestamp needs a time zone in the document, a datetime must not have one.",
@@ -148,8 +148,8 @@
       }
     },
     "whitespace": {
-      "description": "trim: remove it at both ends (the default). keep: leave it. collapse: trim, and make one space of every run.",
-      "enum": ["trim", "keep", "collapse"]
+      "description": "trim: remove it at both ends (the default). keep: leave it.",
+      "enum": ["trim", "keep"]
     },
     "text": {
       "description": "What to do with elements inside the text. plain: an error (the default). own: leave their text out. all: include it.",

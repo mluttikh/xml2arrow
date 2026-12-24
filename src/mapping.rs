@@ -99,15 +99,8 @@ pub(crate) enum Source {
         table: usize,
         within: Vec<Step>,
     },
-    Info(Info),
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Info {
-    Element,
-    Line,
-    Byte,
-    Document,
+    /// The name of the row's element.
+    ElementName,
 }
 
 /// A value from the document, and what to do with it.
@@ -179,7 +172,6 @@ pub(crate) enum Whitespace {
     #[default]
     Trim,
     Keep,
-    Collapse,
 }
 
 /// Which text of an element counts, if there are elements inside it.

@@ -274,7 +274,7 @@ mod tests {
             expected.sort_unstable();
             assert_eq!(words, expected, "{key}");
         }
-        assert_eq!(count, 21);
+        assert_eq!(count, 17);
     }
 
     #[test]

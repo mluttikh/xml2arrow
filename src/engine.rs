@@ -200,11 +200,6 @@ impl Engine {
                 return Err(batch_error(plan, &reason).into());
             }
         }
-        if let (Some(mapped), Some(plan)) = (&mut self.mapped, &self.plan.mapped) {
-            for (index, table) in self.tables.iter().enumerate() {
-                mapped.end_document(plan, number, index, added(table));
-            }
-        }
         for table in &mut self.tables {
             let rows = added(table);
             if let Some(column) = &mut table.document_column {
@@ -455,8 +450,8 @@ impl Engine {
         for index in &mut state.indexes {
             arrays.push(index.finish()?);
         }
-        if let (Some(mapped), Some(plan)) = (&mut self.mapped, &self.plan.mapped) {
-            mapped.finish_numbers(plan, table, state.rows_in_batch, &mut arrays)?;
+        if let Some(mapped) = &mut self.mapped {
+            mapped.finish_numbers(table, &mut arrays)?;
         }
         for column in columns.iter_mut() {
             arrays.push(column.finish()?);

@@ -12,7 +12,7 @@ use arrow::datatypes::{DataType, Field, Schema};
 use crate::columns::arrow_type;
 use crate::config::DType;
 use crate::errors::{ConfigProblem, Error};
-use crate::mapping::{self, Info, Mapping, Read, Scalar, Source, Step, Type, Whitespace};
+use crate::mapping::{self, Mapping, Read, Scalar, Source, Step, Type, Whitespace};
 use crate::plan::{
     CellRules, Children, ColumnPlan, CounterPlan, DefaultValue, MappedPlan, MappedTable, Missing,
     NumberPlan, Options, Plan, TablePlan, Take,
@@ -108,14 +108,7 @@ pub(crate) fn lower(mapping: &Mapping) -> Result<Plan, Refused> {
                     let counter = lowering.counter(mapping, *of, Some(within));
                     number(NumberPlan::Position(counter), DataType::UInt32)
                 }
-                Source::Info(info) => {
-                    let data_type = match info {
-                        Info::Element => DataType::Utf8,
-                        Info::Line | Info::Byte => DataType::UInt64,
-                        Info::Document => DataType::UInt32,
-                    };
-                    number(NumberPlan::Info(*info), data_type)
-                }
+                Source::ElementName => number(NumberPlan::ElementName, DataType::Utf8),
                 Source::Read(read) => {
                     let scopes = lowering.places(table, index, columns.len(), read);
                     let plan = column_plan(&column.name, index, read);
@@ -137,10 +130,9 @@ pub(crate) fn lower(mapping: &Mapping) -> Result<Plan, Refused> {
             *next += 1;
             *next - 1
         });
-        let says_start = |number: &NumberPlan| matches!(number, NumberPlan::Info(info) if *info != Info::Document);
         mapped_tables.push(MappedTable {
             order: order.collect(),
-            keeps_start: numbers.iter().any(says_start),
+            keeps_name: numbers.contains(&NumberPlan::ElementName),
             numbers,
         });
         let paths: Vec<&str> = table.rows.iter().map(|rows| rows.path.as_str()).collect();
@@ -193,10 +185,6 @@ pub(crate) fn lower(mapping: &Mapping) -> Result<Plan, Refused> {
             path: lost.path,
         });
     }
-    let says_position =
-        |number: &NumberPlan| matches!(number, NumberPlan::Info(Info::Line | Info::Byte));
-    let mut numbers = mapped_tables.iter().flat_map(|table| &table.numbers);
-    let tracks_position = numbers.any(says_position);
     Ok(Plan {
         tables,
         columns,
@@ -219,7 +207,6 @@ pub(crate) fn lower(mapping: &Mapping) -> Result<Plan, Refused> {
             choices: compiled.choices,
             tables: mapped_tables,
             namespaces: compiled.namespaces,
-            tracks_position,
         })),
     })
 }
@@ -411,7 +398,6 @@ fn is_simple(table: &mapping::Table, read: &Read, rules: &CellRules) -> bool {
         && rules.scopes.is_empty()
         && !rules.is_list
         && rules.on_repeat == mapping::OnRepeat::Error
-        && rules.whitespace != Whitespace::Collapse
         && rules.null_values.is_empty()
         && !rules.invalid_is_missing
 }
@@ -806,7 +792,7 @@ tables:
         };
         fn element(random: &mut impl FnMut(u32) -> u32, name: &str, depth: u32, xml: &mut String) {
             let value = xml.len();
-            xml.push_str(&format!("<{name}"));
+            xml.push_str(&format!("<{name} i='{value}'"));
             if random(2) == 0 {
                 xml.push_str(&format!(" u='{value}'"));
             }
@@ -830,7 +816,7 @@ tables:
             .collect();
 
         let load = |rows: &str, path: &str| {
-            let columns = format!("n: {{info: byte}}, v: {{path: [{path}], nullable: true}}");
+            let columns = format!("n: '@i', v: {{path: [{path}], nullable: true}}");
             let mapping = Mapping::from_yaml(table(rows, &columns)).ok()?;
             Some(Parser::from_mapping(&mapping).unwrap())
         };
@@ -908,29 +894,15 @@ tables:
     // Whitespace.
     #[case("path: v", "<v>  a  b </v>", "a  b")]
     #[case("path: v, whitespace: keep", "<v>  a  b </v>", "  a  b ")]
-    #[case("path: v, whitespace: collapse", "<v>  a \n b </v>", "a b")]
     #[case("path: v", "<v> a &amp; b </v>", "a & b")]
-    #[case(
-        "path: v, whitespace: collapse",
-        "<v> a  &amp;  b<!-- x --> </v>",
-        "a & b"
-    )]
     #[case("path: v", "<v> <![CDATA[ a ]]> </v>", " a ")]
-    #[case(
-        "path: v, whitespace: collapse",
-        "<v>  <![CDATA[  a ]]>  b</v>",
-        "  a  b"
-    )]
     #[case("path: v", "<v>&#32;a&#32;</v>", " a ")]
     #[case("path: v", "<v>a <![CDATA[]]></v>", "a")]
     #[case("path: v", "<v>a <![CDATA[]]>b</v>", "a b")]
-    #[case("path: v, whitespace: collapse", "<v>a &#32; b</v>", "a   b")]
     // The same for attributes.
     #[case("path: v/@v", "<v v='  a  b '/>", "a  b")]
     #[case("path: v/@v, whitespace: keep", "<v v=' a\tb '/>", " a b ")]
-    #[case("path: v/@v, whitespace: collapse", "<v v=' a\n\n b '/>", "a b")]
     #[case("path: v/@v", "<v v=' &#32;a &amp; b&#32; '/>", " a & b ")]
-    #[case("path: v/@v, whitespace: collapse", "<v v='  a  &amp;  b '/>", "a & b")]
     #[case(
         "path: v/@v, whitespace: keep",
         "<v v=' a  &amp;\tb&#9;c '/>",
@@ -967,11 +939,6 @@ tables:
     #[case("path: v", "<v/><v> </v><v>2</v>", "2")]
     #[case("path: v, on_repeat: first", "<v/><v>1 </v><v> 2</v>", "1")]
     #[case("path: v, on_repeat: last", "<v>1 </v><v> 2 </v><v> </v><v/>", "2")]
-    #[case(
-        "path: v, on_repeat: last, whitespace: collapse",
-        "<v>1 </v><v> 2 3 </v>",
-        "2 3"
-    )]
     #[case("path: v/@i, on_repeat: last", "<v i='1'/><v i='2'/><v i=''/>", "2")]
     #[case("path: [new, old], on_repeat: first", "<old>1</old><new>2</new>", "1")]
     #[case("path: [new, old]", "<old>1</old>", "1")]
@@ -1084,7 +1051,6 @@ tables:
     #[case("/r/a", "{path: v, type: list<string>}", false)]
     #[case("/r/a", "{path: v, on_repeat: first}", false)]
     #[case("/r/a", "{path: v, text: all}", false)]
-    #[case("/r/a", "{path: v, whitespace: collapse}", false)]
     #[case("/r/a", "{path: v, nullable: true, null_values: ['-']}", false)]
     #[case(
         "/r/a",
@@ -1744,11 +1710,6 @@ tables:
         "<v i='1'>2</v><w>3</w><v>4</v><v i='5'/>",
         "[1, 2, 3, 4, 5, ]"
     )]
-    #[case(
-        "path: v, type: list<string>, text: all, whitespace: collapse",
-        "<v> a<b> b </b> c </v><v><b>d</b></v>",
-        "[a b c, d]"
-    )]
     #[case("path: v, type: list<date>", "<v>2026-01-31</v>", "[2026-01-31]")]
     fn a_list_takes_every_match(#[case] column: &str, #[case] row: &str, #[case] expected: &str) {
         let yaml = table("/r/a", &format!("v: {{{column}}}"));
@@ -1790,31 +1751,10 @@ tables:
         assert!(refused.contains("Missing value"), "{refused}");
     }
 
-    // --- Where a row is ---
+    // --- What a row is called ---
 
     #[test]
-    fn info_says_where_a_row_starts_and_what_it_is_called() {
-        let yaml = table(
-            "['/r/*', /]",
-            "e: {info: line}, b: {info: byte}, d: {info: document}",
-        );
-        let xml = "\u{feff}<?xml version='1.0'\n?>\n<!DOCTYPE\n r>\n<r\n>\r\n <a\n/><b></b\n>&#10;<c>\n\n</c\n\n><!--\n--><d/></r>";
-        let at = |tag: &str| xml.find(tag).unwrap();
-        let expected = format!(
-            "7|{}|0;8|{}|0;9|{}|0;14|{}|0;1|0|0",
-            at("<a"),
-            at("<b"),
-            at("<c"),
-            at("<d")
-        );
-        assert_eq!(outcome(&yaml, xml), expected);
-
-        // The byte order mark is not part of the first tag.
-        let yaml = table("/r", "b: {info: byte}");
-        for (xml, byte) in [("\u{feff}<r/>", "3"), ("<r/>", "0"), ("\n<r/>", "1")] {
-            assert_eq!(outcome(&yaml, xml), byte);
-        }
-
+    fn info_says_what_the_element_of_a_row_is_called() {
         let yaml = table("[/r/x, '/r/*/y']", "e: {info: element}, i: '@i'");
         let xml = "<r xmlns:m='u'><m:x i='1'/><x i='2'><q/></x><z><y i='3'/></z></r>";
         assert_eq!(outcome(&yaml, xml), "x|1;x|2;y|3");
@@ -1823,31 +1763,31 @@ tables:
     }
 
     #[test]
-    fn info_in_a_session_starts_again_and_numbers_the_documents() {
+    fn a_failed_document_leaves_no_names_lists_or_dates_behind() {
         let yaml = table(
             "/r/a",
-            "d: {info: document}, l: {info: line}, b: {info: byte}, e: {info: element}, \
-             v: {path: v, type: list<int8>}, t: {path: t, type: date, nullable: true}",
+            "n: {key: t}, e: {info: element}, v: {path: v, type: list<int8>}, \
+             t: {path: t, type: date, nullable: true}",
         );
         let mut session = parser(&yaml).session(SessionOptions::default()).unwrap();
-        let good = b"<r>\n<a><v>1</v><v>2</v><t>2026-01-31</t></a><a/></r>";
+        let good = b"<r><a><v>1</v><v>2</v><t>2026-01-31</t></a><a/></r>";
         session.parse_slice(good).unwrap();
         for bad in [
-            "\n\n<r><a><v>3</v></a><a><v>x</v></a></r>",
+            "<r><a><v>3</v></a><a><v>x</v></a></r>",
             "<r><a><v>4</v></a><a>",
         ] {
             session.parse_slice(bad.as_bytes()).unwrap_err();
         }
         session.parse_slice(good).unwrap();
-        let rows =
-            |document: &str| format!("{document}|2|4|a|[1, 2]|2026-01-31;{document}|2|44|a|[]|~");
-        let taken = show(&session.take().unwrap()["t"]);
-        let second = taken.rsplit(';').next().unwrap().split('|').next().unwrap();
-        assert_eq!(taken, format!("{};{}", rows("0"), rows(second)));
-        // The session counts failed documents too, as in its own column.
-        assert_eq!(second, "3");
+        assert_eq!(
+            show(&session.take().unwrap()["t"]),
+            "0|a|[1, 2]|2026-01-31;1|a|[]|~;2|a|[1, 2]|2026-01-31;3|a|[]|~"
+        );
         session.parse_slice(good).unwrap();
-        assert_eq!(show(&session.finish().unwrap()["t"]), rows("4"));
+        assert_eq!(
+            show(&session.finish().unwrap()["t"]),
+            "4|a|[1, 2]|2026-01-31;5|a|[]|~"
+        );
     }
 
     // --- Namespaces ---

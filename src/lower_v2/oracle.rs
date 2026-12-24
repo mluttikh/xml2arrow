@@ -14,8 +14,8 @@ use super::tests::{outcome_of, show};
 use crate::Parser;
 use crate::config::DType;
 use crate::mapping::{
-    Column, Info, Mapping, Missing, Name, OnRepeat, Place, Read, Scalar, Source, Step, Table, Text,
-    Type, Whitespace,
+    Column, Mapping, Missing, Name, OnRepeat, Place, Read, Scalar, Source, Step, Table, Text, Type,
+    Whitespace,
 };
 
 // --- Documents ---
@@ -28,9 +28,6 @@ struct Element {
     namespace: Option<&'static str>,
     /// The element around it, as a moment in it: its start.
     parent: Option<usize>,
-    /// Where its start tag begins.
-    byte: usize,
-    line: usize,
     start: usize,
     end: usize,
     attributes: Vec<Attribute>,
@@ -105,8 +102,6 @@ impl Writer<'_> {
     /// Writes an element and returns its place in `elements`.
     fn element(&mut self, name: &'static str, parent: Option<usize>, depth: usize) -> usize {
         let start = self.tick();
-        let byte = self.xml.len();
-        let line = 1 + self.xml.matches('\n').count();
         let outer = self.declared.len();
         // A prefix may only be used where it is declared.
         let is_known = |declared: &[(&str, &str)], prefix: &str| {
@@ -209,8 +204,6 @@ impl Writer<'_> {
             name,
             namespace,
             parent,
-            byte,
-            line,
             start,
             end,
             attributes,
@@ -278,10 +271,7 @@ fn config(random: &mut Random) -> String {
                 path.trim_end_matches('/').to_string()
             };
             let mut block = match random.below(10) {
-                9 => format!(
-                    "info: {}",
-                    random.pick(&["element", "line", "byte", "document"])
-                ),
+                9 => "info: element".to_string(),
                 0 => format!("key: {}", random.pick(&["t", "u"])),
                 1 => format!("position: {}", random.pick(&["t", "u"])),
                 2 => format!("position: {}, in: /r", random.pick(&["t", "u"])),
@@ -330,7 +320,7 @@ fn config(random: &mut Random) -> String {
                     block.push_str(random.pick(&["", "", ", null_values: ['2', '']"]));
                 }
                 if !is_number {
-                    let whitespace = ["", ", whitespace: keep", ", whitespace: collapse"];
+                    let whitespace = ["", ", whitespace: keep"];
                     block.push_str(random.pick(&whitespace));
                 }
             }
@@ -663,15 +653,10 @@ impl Document<'_> {
                     };
                     rows.iter().map(number).collect()
                 }
-                Source::Info(info) => {
+                Source::ElementName => {
                     let of = |row: &Row| {
                         let element = self.elements.iter().find(|e| e.start == row.0);
-                        match info {
-                            Info::Element => element.unwrap().name.to_string(),
-                            Info::Line => element.map_or(1, |e| e.line).to_string(),
-                            Info::Byte => element.map_or(0, |e| e.byte).to_string(),
-                            Info::Document => "0".to_string(),
-                        }
+                        element.unwrap().name.to_string()
                     };
                     rows.iter().map(of).collect()
                 }
@@ -705,9 +690,6 @@ fn value_of(pieces: &[(&str, bool)], read: &Read) -> Option<String> {
         true => read.whitespace,
         false => Whitespace::Trim,
     };
-    if whitespace == Whitespace::Collapse {
-        letters.dedup_by(|b, a| is_blank(a) && is_blank(b));
-    }
     if whitespace != Whitespace::Keep {
         while letters.first().is_some_and(is_blank) {
             letters.remove(0);
