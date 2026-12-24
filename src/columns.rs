@@ -11,9 +11,10 @@ use std::str::FromStr;
 use std::sync::Arc;
 
 use arrow::array::{
-    Array, ArrayBuilder, ArrayRef, ArrowPrimitiveType, AsArray, BooleanBuilder, Float32Builder,
-    Float64Builder, Int8Builder, Int16Builder, Int32Builder, Int64Builder, PrimitiveBuilder,
-    StringBuilder, UInt8Builder, UInt16Builder, UInt32Builder, UInt64Builder,
+    Array, ArrayBuilder, ArrayData, ArrayRef, ArrowPrimitiveType, AsArray, BooleanBuilder,
+    Float32Builder, Float64Builder, Int8Builder, Int16Builder, Int32Builder, Int64Builder,
+    MutableArrayData, PrimitiveBuilder, StringBuilder, UInt8Builder, UInt16Builder, UInt32Builder,
+    UInt64Builder, make_array,
 };
 
 use crate::config::DType;
@@ -261,8 +262,16 @@ impl Kept {
         };
         let AssertUnwindSafe(mut arrays) = pieces.arrays;
         arrays.push(last);
-        let arrays: Vec<&dyn Array> = arrays.iter().map(AsRef::as_ref).collect();
-        Ok(arrow::compute::concat(&arrays)?)
+        // Not `arrow::compute::concat`, which has code of its own for every type
+        // there is. That made the Python library almost a megabyte larger, for
+        // something that only a session with a failed document needs.
+        let rows = arrays.iter().map(Array::len).sum();
+        let arrays: Vec<ArrayData> = arrays.iter().map(Array::to_data).collect();
+        let mut all = MutableArrayData::new(arrays.iter().collect(), false, rows);
+        for (index, array) in arrays.iter().enumerate() {
+            all.try_extend(index, 0, array.len())?;
+        }
+        Ok(make_array(all.freeze()))
     }
 }
 
