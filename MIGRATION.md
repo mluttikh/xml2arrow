@@ -5,6 +5,10 @@
 >
 > **0.21.0** is faster and needs no changes; two corner cases differ, see
 > [Changes in 0.21.0](#changes-in-0210).
+>
+> **0.22.0** adds sessions and corrects how attributes are read. Some documents that
+> used to give a wrong value now give an error; see
+> [Changes in 0.22.0](#changes-in-0220).
 
 0.20 is the one release before 1.0 that asks for source changes. They are
 mechanical, and they are what lets every later release add configuration keys,
@@ -322,7 +326,12 @@ and the public API stay as they were, except in two corner cases:
   column can hold. Before, a table with more than 4,294,967,296 rows in one parent
   could raise it even if no `levels` column used that count.
 
-## Changes since 0.21.0
+## Changes in 0.22.0
+
+New is `Session`, which reads many documents into one set of tables; see
+[the README](README.md#many-documents-in-one-set-of-tables). No source changes are
+needed. If your configs read attributes (paths with `@`), check the first three points
+below, because they change results.
 
 ### Two attribute values in one row are an error
 
@@ -337,6 +346,10 @@ already had this check, and now attributes have it too. The parse fails with
 
 Data parsed from such documents by an earlier release holds the joined values.
 
+If the repeated elements are records of their own, give them a table: one whose
+`xml_path` is the element around them, with the attribute as a field. Then each
+of them is a row.
+
 ### An attribute of an element without rows does not reach the next one
 
 If a table reads an attribute of the element its `xml_path` names, the first row in
@@ -348,3 +361,9 @@ that element gets the value. An element without rows used to pass its value on, 
 `xmlns:id="..."` declares the prefix `id`. A path ending in `/@id` used to read it
 as an attribute, and joined it to a real `id`. With `strip_namespaces: false`, a
 path can still name `@xmlns:id` in full.
+
+### Too much text in a column is an error
+
+A text column can hold 2 GiB. Rows that together had more used to panic, and now give
+`Error::ColumnTooLarge`. `Parser::parse_batches` hands out the rows in parts, and in a
+session, `Session::take` makes room.
