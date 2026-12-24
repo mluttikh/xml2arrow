@@ -311,7 +311,7 @@ impl<'c> Migrator<'c> {
         }
         for (key, number) in [("scale", field.scale), ("offset", field.offset)] {
             if let Some(number) = number {
-                write!(block, ", {key}: {number:?}").expect("a string takes it");
+                write!(block, ", {key}: {}", float(number)).expect("a string takes it");
             }
         }
         match (field.nullable, is_text) {
@@ -439,6 +439,25 @@ fn scalar(text: &str) -> String {
     }
     quoted.push('"');
     quoted
+}
+
+/// A number that every YAML reader takes for one. Those of YAML 1.1, such as
+/// PyYAML, take `1e-9` and `1.0e9` for texts: they want a dot, and a sign in the
+/// exponent.
+fn float(number: f64) -> String {
+    if number.is_nan() {
+        return ".nan".to_string();
+    }
+    if number.is_infinite() {
+        return if number > 0.0 { ".inf" } else { "-.inf" }.to_string();
+    }
+    let text = format!("{number:?}");
+    let Some((digits, exponent)) = text.split_once('e') else {
+        return text;
+    };
+    let dot = if digits.contains('.') { "" } else { ".0" };
+    let sign = if exponent.starts_with('-') { "" } else { "+" };
+    format!("{digits}{dot}e{sign}{exponent}")
 }
 
 impl fmt::Display for Note {
@@ -869,6 +888,30 @@ tables:
             matches!(&notes[..], [Note::NeverMatches { .. }]),
             "{notes:?}"
         );
+    }
+
+    const TABLE: &str = "tables: [{name: t, xml_path: /r, levels: [], fields: \
+        [{name: v, xml_path: /r/a, data_type: Float64}]}]";
+
+    #[rstest]
+    #[case(1e-9, "1.0e-9")]
+    #[case(1.5e-7, "1.5e-7")]
+    #[case(-1e16, "-1.0e+16")]
+    #[case(1.25e300, "1.25e+300")]
+    #[case(0.001, "0.001")]
+    #[case(2.0, "2.0")]
+    #[case(f64::INFINITY, ".inf")]
+    #[case(f64::NEG_INFINITY, "-.inf")]
+    fn numbers_are_numbers_to_every_reader(#[case] number: f64, #[case] expected: &str) {
+        assert_eq!(float(number), expected);
+        assert_eq!(yaml_serde::from_str::<f64>(expected).unwrap(), number);
+        if number.is_finite() {
+            let mut old = config(TABLE);
+            old.tables[0].fields[0].scale = Some(number);
+            let yaml = migrate(&old).unwrap().yaml;
+            assert!(yaml.contains(&format!("scale: {expected}")), "{yaml}");
+            new_parser(&yaml);
+        }
     }
 
     #[test]
