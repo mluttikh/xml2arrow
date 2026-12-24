@@ -17,9 +17,11 @@ pub(super) enum At {
 }
 
 pub(super) struct Cell {
-    /// One for each row that is open. Never fewer than there have been at once,
-    /// so that the buffers are used again.
-    rows: Vec<Reading>,
+    /// For the outermost open row, which is nearly always the only one.
+    first: Reading,
+    /// For the open rows inside it. Never fewer than there have been at once, so
+    /// that the buffers are used again.
+    inner: Vec<Reading>,
     outside: Reading,
     /// The scope that the value in `outside` came from.
     origin: usize,
@@ -88,7 +90,8 @@ pub(super) enum Refusal {
 impl Cell {
     pub fn new(scopes: usize) -> Self {
         Self {
-            rows: vec![Reading::default()],
+            first: Reading::default(),
+            inner: Vec::new(),
             outside: Reading::default(),
             origin: 0,
             scopes: vec![Scope::default(); scopes],
@@ -97,8 +100,24 @@ impl Cell {
 
     /// Makes sure there is a place for so many open rows.
     pub fn make_room(&mut self, rows: usize) {
-        if self.rows.len() < rows {
-            self.rows.resize_with(rows, Reading::default);
+        if self.inner.len() + 1 < rows {
+            self.inner.resize_with(rows - 1, Reading::default);
+        }
+    }
+
+    #[inline(always)]
+    fn row(&self, row: usize) -> &Reading {
+        match row {
+            0 => &self.first,
+            _ => &self.inner[row - 1],
+        }
+    }
+
+    #[inline(always)]
+    fn row_mut(&mut self, row: usize) -> &mut Reading {
+        match row {
+            0 => &mut self.first,
+            _ => &mut self.inner[row - 1],
         }
     }
 
@@ -107,7 +126,7 @@ impl Cell {
     #[inline(always)]
     fn reading(&mut self, at: At) -> &mut Reading {
         match at {
-            At::Row(row) => &mut self.rows[row],
+            At::Row(row) => self.row_mut(row),
             At::Outside(_) => &mut self.outside,
         }
     }
@@ -196,7 +215,7 @@ impl Cell {
     #[inline(always)]
     fn intake(&self, at: At, rules: &CellRules) -> Intake {
         let (has_value, lasts_longer) = match at {
-            At::Row(row) => (self.rows[row].has_value || self.outside.has_value, false),
+            At::Row(row) => (self.row(row).has_value || self.outside.has_value, false),
             At::Outside(scope) => {
                 if self.scopes[scope].went_without {
                     return Intake::RefuseLate;
@@ -267,12 +286,74 @@ impl Cell {
         Ok(())
     }
 
+    // --- Simple columns ---
+    //
+    // What is above comes down to this if `CellRules::is_simple`. Such a column
+    // only needs `first`, and of that the value, `has_value`, `present`,
+    // `too_large` and `held_whitespace`. The steps above can still take a value
+    // in, where the element has more to do. They leave nothing else behind that
+    // matters here.
+
+    /// A matching element or attribute begins.
+    #[inline(always)]
+    pub fn begin_simple(&mut self) -> Result<(), Refusal> {
+        let reading = &mut self.first;
+        if reading.has_value {
+            return Err(Refusal::Repeat);
+        }
+        reading.present = true;
+        reading.held_whitespace.clear();
+        Ok(())
+    }
+
+    /// See [`Cell::push_text`] and [`Cell::push`].
+    #[inline(always)]
+    pub fn push_simple(&mut self, piece: &[u8], literal: bool, rules: &CellRules) {
+        let reading = &mut self.first;
+        // Nearly always there is nothing to trim or to leave out, and nothing
+        // held back that this piece would decide about.
+        if let [first, .., last] | [first @ last] = piece
+            && (rules.whitespace == Whitespace::Keep
+                || !first.is_ascii_whitespace() && !last.is_ascii_whitespace())
+            && reading.held_whitespace.is_empty()
+            && reading.value.len() + piece.len() <= rules.max_value_bytes
+        {
+            reading.has_value = true;
+            reading.value.extend_from_slice(piece);
+        } else {
+            reading.push_rest(piece, literal, rules);
+        }
+    }
+
+    /// The value of the open row, or `None` if it is absent, and whether it is
+    /// too large.
+    #[inline(always)]
+    pub fn simple_value(&self, rules: &CellRules) -> (Option<&[u8]>, bool) {
+        let reading = &self.first;
+        // Text tells an absent element from an empty one, other types do not.
+        let is_there = match rules.is_text {
+            true => reading.present,
+            false => reading.has_value,
+        };
+        (is_there.then_some(&reading.value), reading.too_large)
+    }
+
+    /// The row is written.
+    #[inline(always)]
+    pub fn end_simple_row(&mut self) {
+        let reading = &mut self.first;
+        reading.value.clear();
+        reading.has_value = false;
+        reading.present = false;
+        reading.held_whitespace.clear();
+    }
+
     // --- Rows ---
 
     /// The value of the open row, and whether it is too large.
     #[inline(always)]
     pub fn value(&self, row: usize) -> (&[u8], bool) {
-        let own = &self.rows[row];
+        let own = self.row(row);
         let reading = match !own.has_value && self.outside.has_value {
             true => &self.outside,
             false => own,
@@ -282,7 +363,7 @@ impl Cell {
 
     /// The items of a list, and whether one is too large.
     pub fn items(&self, row: usize) -> (impl Iterator<Item = &[u8]>, bool) {
-        let own = &self.rows[row];
+        let own = self.row(row);
         let ends = own.items.iter().skip(1).copied().chain([own.value.len()]);
         let items = own.items.iter().zip(ends);
         let items = items.map(|(&start, end)| &own.value[start..end]);
@@ -293,7 +374,7 @@ impl Cell {
     /// without text.
     #[inline(always)]
     pub fn is_present(&self, row: usize) -> bool {
-        self.rows[row].present || self.scopes.iter().any(|scope| scope.present)
+        self.row(row).present || self.scopes.iter().any(|scope| scope.present)
     }
 
     /// The row is written. A value from outside it stays.
@@ -303,7 +384,7 @@ impl Cell {
     /// as `null_values`, was there in time.
     #[inline(always)]
     pub fn end_row(&mut self, row: usize, is_absent: bool) {
-        self.rows[row].reset();
+        self.row_mut(row).reset();
         if is_absent {
             for scope in &mut self.scopes {
                 scope.went_without = true;
@@ -323,7 +404,8 @@ impl Cell {
     }
 
     pub fn begin_document(&mut self) {
-        for reading in &mut self.rows {
+        self.first.reset();
+        for reading in &mut self.inner {
             reading.reset();
         }
         self.outside.reset();
@@ -352,6 +434,13 @@ impl Reading {
         self.items.push(self.start);
         self.has_value = false;
         self.held_whitespace.clear();
+    }
+
+    /// [`Reading::push`] for a simple column, as a call, because it is rare.
+    #[inline(never)]
+    fn push_rest(&mut self, piece: &[u8], literal: bool, rules: &CellRules) {
+        let pushed = self.push(piece, literal, rules);
+        debug_assert_eq!(pushed, Ok(()), "a repeat was refused at its start");
     }
 
     #[inline(always)]

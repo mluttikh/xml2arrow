@@ -227,14 +227,22 @@ impl Engine {
         let Some(node) = self.plan.node(self.current) else {
             return Ok(NodeId::UNKNOWN);
         };
+        match node.children.get(name) {
+            Some(child) => Ok(child),
+            None => self.find_other(name),
+        }
+    }
+
+    /// Where an element leads whose name no path asks for here.
+    fn find_other(&self, name: &[u8]) -> Result<NodeId> {
         let Some(plan) = &self.plan.mapped else {
             return Ok(NodeId::UNKNOWN);
         };
         let actions = &plan.actions[self.current.index()];
-        if let Some(column) = actions.plain {
-            return Err(self.markup_in_plain_text(column, name));
+        match actions.plain {
+            Some(column) => Err(self.markup_in_plain_text(column, name)),
+            None => Ok(actions.other),
         }
-        Ok(node.children.get(name).unwrap_or(actions.other))
     }
 
     #[inline]
@@ -290,6 +298,29 @@ impl Engine {
         let Some(node) = self.plan.node(id) else {
             return Ok(false);
         };
+        let has_attributes = !node.attributes.is_empty();
+        match node.has_actions {
+            true => self.start_actions(id, name)?,
+            false => self.begin_simple(id)?,
+        }
+        Ok(has_attributes)
+    }
+
+    /// An element or attribute begins that only simple columns read.
+    #[inline(always)]
+    fn begin_simple(&mut self, id: NodeId) -> Result<()> {
+        let (_, state) = mapped!(self);
+        for &column in &*self.plan.nodes[id.index()].present {
+            self.columns[column].matched = true;
+            if let Err(refusal) = state.cells[column].begin_simple() {
+                return Err(self.refused(column, At::Row(0), &refusal));
+            }
+        }
+        Ok(())
+    }
+
+    /// Everything in [`Actions`] for a start tag.
+    fn start_actions(&mut self, id: NodeId, name: &[u8]) -> Result<()> {
         let depth = self.parents.len();
         let (plan, state) = mapped!(self);
         let actions = &plan.actions[id.index()];
@@ -313,13 +344,36 @@ impl Engine {
         for &take in &actions.whole {
             state.whole.push((take.column, state.at(take)));
         }
-        Ok(!node.attributes.is_empty())
+        Ok(())
+    }
+
+    /// An attribute whose value is simply what is written, as nearly all are.
+    #[inline]
+    pub fn plain_attribute_mapped(&mut self, attribute: NodeId, value: &[u8]) -> Result<()> {
+        let node = &self.plan.nodes[attribute.index()];
+        if node.has_actions {
+            self.begin_attribute_mapped(attribute)?;
+            return self.attribute_value_mapped(attribute, value, true);
+        }
+        let (plan, state) = mapped!(self);
+        for &column in &*node.present {
+            self.columns[column].matched = true;
+            let cell = &mut state.cells[column];
+            if let Err(refusal) = cell.begin_simple() {
+                return Err(self.refused(column, At::Row(0), &refusal));
+            }
+            cell.push_simple(value, true, &plan.rules[column]);
+        }
+        Ok(())
     }
 
     /// An attribute found with [`Engine::attribute`]. Its value comes next, in
     /// one or more pieces.
     #[inline]
     pub fn begin_attribute_mapped(&mut self, attribute: NodeId) -> Result<()> {
+        if !self.plan.nodes[attribute.index()].has_actions {
+            return self.begin_simple(attribute);
+        }
         let depth = self.parents.len();
         let (plan, state) = mapped!(self);
         for &take in &plan.actions[attribute.index()].takes {
@@ -341,6 +395,13 @@ impl Engine {
         literal: bool,
     ) -> Result<()> {
         let (plan, state) = mapped!(self);
+        let node = &self.plan.nodes[attribute.index()];
+        if !node.has_actions {
+            for &column in &*node.present {
+                state.cells[column].push_simple(piece, literal, &plan.rules[column]);
+            }
+            return Ok(());
+        }
         for &take in &plan.actions[attribute.index()].takes {
             let (column, at) = (take.column, state.at(take));
             let (cell, rules) = (&mut state.cells[column], &plan.rules[column]);
@@ -355,6 +416,27 @@ impl Engine {
     #[inline(always)]
     pub fn text_mapped(&mut self, piece: &[u8], literal: bool) -> Result<()> {
         let (plan, state) = mapped!(self);
+        if let Some(node) = self.plan.node(self.current) {
+            for &column in &*node.text {
+                state.cells[column].push_simple(piece, literal, &plan.rules[column]);
+            }
+            if node.has_actions {
+                self.text_actions(piece, literal)?;
+            }
+        }
+        // All text inside such an element counts, also where no path leads.
+        match self
+            .mapped
+            .as_ref()
+            .is_some_and(|state| !state.whole.is_empty())
+        {
+            true => self.text_whole(piece, literal),
+            false => Ok(()),
+        }
+    }
+
+    fn text_actions(&mut self, piece: &[u8], literal: bool) -> Result<()> {
+        let (plan, state) = mapped!(self);
         if let Some(actions) = plan.actions.get(self.current.index()) {
             for &take in &actions.text {
                 let (column, at) = (take.column, state.at(take));
@@ -364,6 +446,11 @@ impl Engine {
                 }
             }
         }
+        Ok(())
+    }
+
+    fn text_whole(&mut self, piece: &[u8], literal: bool) -> Result<()> {
+        let (plan, state) = mapped!(self);
         for &(column, at) in &state.whole {
             let (cell, rules) = (&mut state.cells[column], &plan.rules[column]);
             if let Err(refusal) = cell.push_text(at, piece, literal, rules) {
@@ -388,6 +475,19 @@ impl Engine {
             return Ok(false);
         };
         let stops = node.stops;
+        if node.has_actions {
+            self.end_actions(closed)?;
+        }
+        if stops {
+            let (plan, state) = mapped!(self);
+            state.drop_open_rows(&plan.actions[NodeId::ROOT.index()]);
+            self.end_document_mapped()?;
+        }
+        Ok(stops)
+    }
+
+    /// Everything in [`Actions`] for an end tag.
+    fn end_actions(&mut self, closed: NodeId) -> Result<()> {
         let (plan, state) = mapped!(self);
         let actions = &plan.actions[closed.index()];
         for &take in &actions.takes {
@@ -404,12 +504,7 @@ impl Engine {
         if !actions.rows.is_empty() || !actions.counts.is_empty() {
             self.end_rows(closed)?;
         }
-        if stops {
-            let (plan, state) = mapped!(self);
-            state.drop_open_rows(&plan.actions[NodeId::ROOT.index()]);
-            self.end_document_mapped()?;
-        }
-        Ok(stops)
+        Ok(())
     }
 
     /// Whether a reference in the text here would be part of a value.
@@ -419,7 +514,10 @@ impl Engine {
     }
 
     fn first_reader(&self) -> Option<usize> {
-        let own = self.plan.mapped.as_ref()?.actions.get(self.current.index());
+        let index = self.current.index();
+        let simple = self.plan.nodes.get(index);
+        let simple = simple.and_then(|node| node.text.first()).copied();
+        let own = self.plan.mapped.as_ref()?.actions.get(index);
         let own = own.and_then(|actions| actions.text.first());
         let whole = || {
             self.mapped
@@ -428,7 +526,7 @@ impl Engine {
                 .first()
                 .map(|(column, _)| *column)
         };
-        own.map(|take| take.column).or_else(whole)
+        simple.or(own.map(|take| take.column)).or_else(whole)
     }
 
     fn end_rows(&mut self, node: NodeId) -> Result<()> {
@@ -501,9 +599,12 @@ impl Engine {
                 let column_plan = &self.plan.columns[index];
                 let (column, cell) = (&mut self.columns[index], &mut state.cells[index]);
                 let rules = &plan.rules[index];
-                let added = match rules.is_list {
-                    true => append_list(column, cell, row, column_plan, rules),
-                    false => append(column, cell, row, column_plan, rules),
+                let added = if rules.is_simple {
+                    append_simple(column, cell, column_plan, rules)
+                } else if rules.is_list {
+                    append_list(column, cell, row, column_plan, rules)
+                } else {
+                    append(column, cell, row, column_plan, rules)
                 };
                 bytes += added.map_err(|error| error.with_row(rows.row))?;
             }
@@ -705,17 +806,51 @@ fn append(
         }
     }
     if is_missing {
-        match &rules.missing {
-            Missing::Error => return Err(missing(plan)),
-            Missing::Null => column.append_null(plan),
-            Missing::Default(default) => {
-                length = default.text.len();
-                column.append(&default.text, &default.plan)?;
-            }
-        }
+        length = append_missing(column, plan, rules)?.unwrap_or(length);
     }
     cell.end_row(row, is_absent);
     Ok(length)
+}
+
+/// [`append`] for a [simple](CellRules::is_simple) column.
+#[inline]
+fn append_simple(
+    column: &mut Column,
+    cell: &mut Cell,
+    plan: &ColumnPlan,
+    rules: &CellRules,
+) -> Result<usize> {
+    let (value, too_large) = cell.simple_value(rules);
+    if too_large {
+        return Err(value_too_large(plan, rules.max_value_bytes));
+    }
+    let length = match value {
+        Some(value) => {
+            column.append(value, plan)?;
+            value.len()
+        }
+        None => append_missing(column, plan, rules)?.unwrap_or(0),
+    };
+    cell.end_simple_row();
+    Ok(length)
+}
+
+/// Adds what the config says about a missing value. Returns the length of the
+/// default, if it is one.
+fn append_missing(
+    column: &mut Column,
+    plan: &ColumnPlan,
+    rules: &CellRules,
+) -> Result<Option<usize>> {
+    match &rules.missing {
+        Missing::Error => return Err(missing(plan)),
+        Missing::Null => column.append_null(plan),
+        Missing::Default(default) => {
+            column.append(&default.text, &default.plan)?;
+            return Ok(Some(default.text.len()));
+        }
+    }
+    Ok(None)
 }
 
 impl Index<StringBuilder> {
