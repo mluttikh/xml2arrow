@@ -8,11 +8,16 @@
 //! is built or loaded, and again in `Parser::new`. A configuration mistake is
 //! an error at load rather than a wrong column at parse.
 
-use std::{collections::HashSet, fs::File, io::BufWriter, path::Path};
+use std::{
+    collections::{HashMap, HashSet},
+    fs::File,
+    io::BufWriter,
+    path::Path,
+};
 
 use crate::errors::{ConfigIssue, ConversionKind, Error, Result};
 use arrow::datatypes::DataType;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, de::IgnoredAny};
 
 /// Configuration for the XML parser.
 ///
@@ -290,6 +295,39 @@ pub struct Config {
     /// Parser options.
     #[serde(default)]
     pub parser_options: ParserOptions,
+    /// What the file has under `metadata`, for `migrate` to take along. Set by
+    /// [`Config::from_yaml_bytes`] rather than by serde, so that nothing in it
+    /// can keep a config from loading.
+    #[serde(skip_deserializing, skip_serializing_if = "Option::is_none")]
+    pub(crate) metadata: Option<Metadata>,
+}
+
+/// The user's own data in a config. The parser has no use for it.
+///
+/// `None` if it cannot be kept. Version 1 ignores keys it does not know, whatever
+/// is in them, and that includes what the YAML library refuses to hold, such as
+/// a map with the same key twice.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub(crate) struct Metadata(pub Option<yaml_serde::Value>);
+
+impl Metadata {
+    /// Of a file that is known to load as a [`Config`].
+    fn of_file(yaml: &[u8]) -> Option<Self> {
+        #[derive(Deserialize)]
+        struct Annotated {
+            metadata: Option<yaml_serde::Value>,
+        }
+        // Spares nearly all files the second reading.
+        if !yaml.windows(8).any(|text| text == b"metadata") {
+            return None;
+        }
+        if let Ok(file) = yaml_serde::from_slice::<Annotated>(yaml) {
+            return file.metadata.map(|value| Self(Some(value)));
+        }
+        // Only its presence matters now, so a key that is there twice is fine.
+        let file: HashMap<String, IgnoredAny> = yaml_serde::from_slice(yaml).ok()?;
+        file.contains_key("metadata").then_some(Self(None))
+    }
 }
 
 impl Config {
@@ -515,15 +553,16 @@ impl Config {
     /// fails here before validation can look at its version. The version is the
     /// useful thing to report, so a failure reads it on its own first.
     pub(crate) fn from_yaml_bytes(yaml: &[u8]) -> Result<Self> {
-        let config: Config =
-            yaml_serde::from_slice(without_byte_order_mark(yaml)).map_err(|error| {
-                let version = declared_version(yaml).and_then(|version| match version.as_str() {
-                    Some("2-preview") => Some(2),
-                    _ => version.as_u64()?.try_into().ok(),
-                });
-                unsupported_version(version).map_or_else(|| Error::Yaml(error), Error::from)
-            })?;
+        let yaml = without_byte_order_mark(yaml);
+        let mut config: Config = yaml_serde::from_slice(yaml).map_err(|error| {
+            let version = declared_version(yaml).and_then(|version| match version.as_str() {
+                Some("2-preview") => Some(2),
+                _ => version.as_u64()?.try_into().ok(),
+            });
+            unsupported_version(version).map_or_else(|| Error::Yaml(error), Error::from)
+        })?;
         config.validate()?;
+        config.metadata = Metadata::of_file(yaml);
         Ok(config)
     }
 
@@ -688,6 +727,7 @@ impl ConfigBuilder {
     /// for any violation listed on [`Config::validate`].
     pub fn build(self) -> Result<Config> {
         let config = Config {
+            metadata: None,
             version: None,
             tables: self.tables,
             parser_options: self.parser_options,
@@ -1019,6 +1059,7 @@ mod tests {
     fn test_config_yaml_roundtrip_preserves_values(
         #[values(
             Config {
+                metadata: None,
  version: None,
                 parser_options: Default::default(),
                 tables: vec![
@@ -1041,6 +1082,7 @@ mod tests {
                 ],
             },
             Config {
+                metadata: None,
  version: None,
                 parser_options: Default::default(),
                 tables: vec![]
@@ -1213,6 +1255,7 @@ tables:
     #[test]
     fn test_yaml_write_invalid_path_returns_error() {
         let config = Config {
+            metadata: None,
             version: None,
             tables: vec![],
             parser_options: Default::default(),
@@ -1311,6 +1354,33 @@ tables:
             !config.parser_options.trim_text,
             "trim_text should default to false when parser_options is empty"
         );
+    }
+
+    /// `migrate` takes `metadata` along, so a config remembers it, and whatever is
+    /// in there must not keep a file from loading that loaded before.
+    #[rstest]
+    #[case::none("", None)]
+    #[case::nothing("metadata:", None)]
+    #[case::a_path_only("# metadata", None)]
+    #[case::a_text("metadata: x", Some(Metadata(Some("x".into()))))]
+    #[case::a_key_twice("metadata: {a: 1, a: 2}", Some(Metadata(None)))]
+    #[case::there_twice("metadata: a\nmetadata: b", Some(Metadata(None)))]
+    fn metadata_is_remembered(#[case] yaml: &str, #[case] expected: Option<Metadata>) {
+        let yaml = format!("{yaml}\ntables: [{{name: t, xml_path: /r, levels: [], fields: []}}]");
+        let config = Config::from_yaml_str(&yaml).unwrap();
+        assert_eq!(config.metadata, expected);
+    }
+
+    #[test]
+    fn metadata_survives_writing_the_config() {
+        let config = Config::from_yaml_str(
+            "metadata: {owner: me, versions: [v1.0, 2]}\n\
+             tables: [{name: t, xml_path: /r, levels: [], fields: []}]",
+        )
+        .unwrap();
+        let file = tempfile::NamedTempFile::new().unwrap();
+        config.to_yaml_file(file.path()).unwrap();
+        assert_eq!(Config::from_yaml_file(file.path()).unwrap(), config);
     }
 
     /// Users embed extra annotations (`unit`, `description`, custom metadata)
@@ -1511,6 +1581,7 @@ tables:
     #[test]
     fn test_duplicate_table_names_rejected() {
         let config = Config {
+            metadata: None,
             version: None,
             parser_options: Default::default(),
             tables: vec![
@@ -1526,6 +1597,7 @@ tables:
     #[test]
     fn test_empty_table_name_rejected() {
         let config = Config {
+            metadata: None,
             version: None,
             parser_options: Default::default(),
             tables: vec![TableConfig::new("", "/root", vec![], vec![])],
@@ -1538,6 +1610,7 @@ tables:
     #[test]
     fn test_empty_table_xml_path_rejected() {
         let config = Config {
+            metadata: None,
             version: None,
             parser_options: Default::default(),
             tables: vec![TableConfig::new("items", "", vec![], vec![])],
@@ -1602,6 +1675,7 @@ tables:
     #[test]
     fn test_duplicate_field_names_in_same_table_rejected() {
         let config = Config {
+            metadata: None,
             version: None,
             parser_options: Default::default(),
             tables: vec![TableConfig::new(
@@ -1626,6 +1700,7 @@ tables:
     #[test]
     fn test_same_field_name_in_different_tables_allowed() {
         let config = Config {
+            metadata: None,
             version: None,
             parser_options: Default::default(),
             tables: vec![
@@ -1657,6 +1732,7 @@ tables:
     #[test]
     fn test_empty_field_name_rejected() {
         let config = Config {
+            metadata: None,
             version: None,
             parser_options: Default::default(),
             tables: vec![TableConfig::new(
@@ -1678,6 +1754,7 @@ tables:
     #[test]
     fn test_empty_field_xml_path_rejected() {
         let config = Config {
+            metadata: None,
             version: None,
             parser_options: Default::default(),
             tables: vec![TableConfig::new(
@@ -1699,6 +1776,7 @@ tables:
     #[test]
     fn test_field_path_not_under_table_path_rejected() {
         let config = Config {
+            metadata: None,
             version: None,
             parser_options: Default::default(),
             tables: vec![TableConfig::new(
@@ -1722,6 +1800,7 @@ tables:
         // "/root/items_other" starts with "/root/item" as a *string* but is
         // not under it as a *path* — the check must be segment-aware.
         let config = Config {
+            metadata: None,
             version: None,
             parser_options: Default::default(),
             tables: vec![TableConfig::new(
@@ -1744,6 +1823,7 @@ tables:
     fn test_field_path_equal_to_table_path_accepted() {
         // A field can capture the table element's own text content.
         let config = Config {
+            metadata: None,
             version: None,
             parser_options: Default::default(),
             tables: vec![TableConfig::new(
@@ -1765,6 +1845,7 @@ tables:
         // The path tree stores one table per node; a duplicate path
         // would silently starve the earlier table of rows.
         let config = Config {
+            metadata: None,
             version: None,
             parser_options: Default::default(),
             tables: vec![
@@ -1784,6 +1865,7 @@ tables:
         // "/data", "data" and "/data/" all resolve to the same path
         // node, so they must count as duplicates regardless of spelling.
         let config = Config {
+            metadata: None,
             version: None,
             parser_options: Default::default(),
             tables: vec![
@@ -1798,6 +1880,7 @@ tables:
     #[test]
     fn test_field_path_under_table_path_accepted() {
         let config = Config {
+            metadata: None,
             version: None,
             parser_options: Default::default(),
             tables: vec![TableConfig::new(
@@ -1817,6 +1900,7 @@ tables:
     #[test]
     fn test_root_table_allows_any_field_path() {
         let config = Config {
+            metadata: None,
             version: None,
             parser_options: Default::default(),
             tables: vec![TableConfig::new(
@@ -1836,6 +1920,7 @@ tables:
     #[test]
     fn test_valid_config_passes_all_checks() {
         let config = Config {
+            metadata: None,
             version: None,
             parser_options: Default::default(),
             tables: vec![
