@@ -24,7 +24,7 @@ use arrow::error::ArrowError;
 use crate::config::DType;
 use crate::errors::{Error, ParseKind, Result};
 use crate::mapping::{Scalar, Type, Unit};
-use crate::plan::ColumnPlan;
+use crate::plan::{ColumnPlan, Missing, Whitespace};
 use crate::times;
 
 /// The length an Arrow `Utf8` array can address with its `i32` offsets. The
@@ -33,6 +33,7 @@ pub(crate) const MAX_TEXT_BYTES: usize = i32::MAX as usize;
 
 pub(crate) struct Column {
     data_type: Type,
+    whitespace: Whitespace,
     values: Values,
     /// The rows before the ones in `values`, after a document was undone.
     kept: Kept,
@@ -55,7 +56,7 @@ pub(crate) struct Column {
     /// Set when a piece was refused because of `max_value_bytes`. Reported when
     /// the row is complete.
     too_large: bool,
-    /// Whitespace read after the value so far, under `trim_text`. Whether it is
+    /// Whitespace read after the value so far, if it is trimmed. Whether it is
     /// trailing is unknown until the row is complete: if more content follows,
     /// it was inside the value and is put back; if not, it is dropped.
     held_whitespace: Vec<u8>,
@@ -65,6 +66,7 @@ impl Column {
     pub fn new(plan: &ColumnPlan) -> Self {
         Self {
             data_type: plan.data_type,
+            whitespace: plan.whitespace,
             values: Values::new(plan.data_type),
             kept: Kept::default(),
             value: Vec::with_capacity(128),
@@ -84,9 +86,35 @@ impl Column {
         self.matched = true;
     }
 
-    /// Adds a piece to the current value.
+    /// Adds a piece to the current value. `literal` is false for text that the
+    /// document spelled out, as CDATA or a reference.
     #[inline]
-    pub fn push(&mut self, piece: &[u8], max_value_bytes: usize) {
+    pub fn push(&mut self, piece: &[u8], literal: bool, max_value_bytes: usize) {
+        // Nearly always there is nothing to trim, and nothing held back that this
+        // piece would decide about.
+        if self.whitespace == Whitespace::Keep
+            || has_clean_ends(piece) && self.held_whitespace.is_empty()
+        {
+            self.add(piece, max_value_bytes);
+        } else {
+            self.push_trimmed(piece, literal, max_value_bytes);
+        }
+    }
+
+    /// The first piece of an attribute's value, and nearly always all of it.
+    #[inline(always)]
+    pub fn push_attribute(&mut self, piece: &[u8], max_value_bytes: usize) {
+        if self.whitespace == Whitespace::Keep {
+            self.add(piece, max_value_bytes);
+        } else {
+            // Blank ones are there too.
+            self.mark_present();
+            self.push(piece, true, max_value_bytes);
+        }
+    }
+
+    #[inline]
+    fn add(&mut self, piece: &[u8], max_value_bytes: usize) {
         self.has_value = true;
         self.matched = true;
         // Refused, not cut short: a value that stops midway is corrupt data.
@@ -97,15 +125,16 @@ impl Column {
         self.value.extend_from_slice(piece);
     }
 
-    /// `push` under `trim_text`: leaves out the whitespace around the value.
+    /// `push`, leaving out the whitespace around the value.
     ///
     /// The XML reader cannot do this, because it sees pieces, not values:
     /// trimming each piece turned `x &amp; y` into `x&y`.
     ///
-    /// `literal` is false for text the document spelled out, as CDATA or a
-    /// reference. Its whitespace was written on purpose and is kept, even at
-    /// the edges.
-    pub fn push_trimmed(&mut self, piece: &[u8], literal: bool, max_value_bytes: usize) {
+    /// Whitespace that is not `literal` was written on purpose and is kept, even
+    /// at the edges, unless it cannot matter to this type of value.
+    #[inline(never)]
+    fn push_trimmed(&mut self, piece: &[u8], literal: bool, max_value_bytes: usize) {
+        let literal = literal || self.whitespace == Whitespace::Ignore;
         let (content, trailing) = if literal {
             let piece = if self.value.is_empty() {
                 piece.trim_ascii_start()
@@ -121,15 +150,15 @@ impl Column {
             if !self.held_whitespace.is_empty() {
                 // Taken and handed back, so the buffer keeps its allocation.
                 let mut held = std::mem::take(&mut self.held_whitespace);
-                self.push(&held, max_value_bytes);
+                self.add(&held, max_value_bytes);
                 held.clear();
                 self.held_whitespace = held;
             }
-            self.push(content, max_value_bytes);
+            self.add(content, max_value_bytes);
         } else if !literal {
             // An empty CDATA section is a value; blank text is not, so that
             // `<v> </v><v>2</v>` stays legal.
-            self.push(content, max_value_bytes);
+            self.add(content, max_value_bytes);
         }
 
         // Held whitespace is no part of the value yet, so it must not trip
@@ -140,24 +169,26 @@ impl Column {
         }
     }
 
-    /// Converts the current value, appends it, and starts the next row.
+    /// Converts the current value, appends it, and starts the next row. Returns
+    /// false if there was no value, as [`Column::append`] does.
     #[inline]
-    pub fn end_row(&mut self, plan: &ColumnPlan, max_value_bytes: usize) -> Result<()> {
+    pub fn end_row(&mut self, plan: &ColumnPlan, max_value_bytes: usize) -> Result<bool> {
         if self.too_large {
             return Err(value_too_large(plan, max_value_bytes));
         }
-        let is_missing = !(self.has_value || self.present);
-        self.values.append(&self.value, is_missing, plan)?;
+        let is_absent = !(self.has_value || self.present);
+        let is_done = self.values.append(&self.value, is_absent, plan)?;
         self.value.clear();
         self.has_value = false;
         self.present = false;
         self.held_whitespace.clear();
-        Ok(())
+        Ok(is_done)
     }
 
-    /// Appends a value that is there, without the version 1 rules above.
+    /// Appends a value that was collected elsewhere. Returns false if there is
+    /// none in it, and [`Column::append_missing`] has to say what goes there.
     #[inline]
-    pub fn append(&mut self, value: &[u8], plan: &ColumnPlan) -> Result<()> {
+    pub fn append(&mut self, value: &[u8], plan: &ColumnPlan) -> Result<bool> {
         self.values.append(value, false, plan)
     }
 
@@ -168,7 +199,9 @@ impl Column {
         plan: &ColumnPlan,
     ) -> Result<()> {
         for item in items {
-            self.values.append(item, false, plan)?;
+            if !self.values.append(item, false, plan)? {
+                return Err(missing(plan));
+            }
         }
         if let Values::List(lists) = &mut self.values {
             let end =
@@ -178,11 +211,20 @@ impl Column {
         Ok(())
     }
 
-    /// Only for a nullable column.
-    pub fn append_null(&mut self, plan: &ColumnPlan) {
-        debug_assert!(plan.nullable);
-        let appended = self.values.append(b"", true, plan);
-        appended.expect("no value is null in a nullable column");
+    /// Appends what the config says about a missing value, and returns its length.
+    #[inline(never)]
+    pub fn append_missing(&mut self, plan: &ColumnPlan) -> Result<usize> {
+        let (text, plan) = match &plan.missing {
+            Missing::Error => return Err(missing(plan)),
+            Missing::Null => {
+                self.values.append_null();
+                return Ok(0);
+            }
+            Missing::Empty => (&[][..], plan),
+            Missing::Default(default) => (&default.text[..], &default.plan),
+        };
+        self.values.append(text, false, plan)?;
+        Ok(text.len())
     }
 
     pub fn finish(&mut self) -> Result<ArrayRef> {
@@ -235,6 +277,15 @@ impl Column {
     /// column from nothing again.
     pub fn reserve(&mut self, rows: usize, bytes: usize) {
         self.values = Values::with_capacity(self.data_type, rows, bytes);
+    }
+}
+
+#[inline]
+fn has_clean_ends(piece: &[u8]) -> bool {
+    match piece {
+        [first, .., last] => !first.is_ascii_whitespace() && !last.is_ascii_whitespace(),
+        [only] => !only.is_ascii_whitespace(),
+        [] => false,
     }
 }
 
@@ -369,6 +420,10 @@ impl Lists {
         )
     }
 
+    fn append_null(&mut self) {
+        unreachable!("a list without items is empty, and never null");
+    }
+
     fn append_array(&mut self, lists: &ListArray) {
         let ends = lists.value_offsets();
         let (first, last) = (ends[0], ends[ends.len() - 1]);
@@ -499,27 +554,30 @@ impl Values {
         }
     }
 
+    fn append_null(&mut self) {
+        each_builder!(self, builder => builder.append_null());
+    }
+
     fn finish(&mut self) -> ArrayRef {
         each_builder!(self, builder => Arc::new(builder.finish()))
     }
 
-    /// `is_missing` tells an absent element from an empty one, which only
+    /// If there is no value, a nullable column gets a null here, where the type is
+    /// known. Any other gets nothing yet, and the result is false.
+    ///
+    /// `is_absent` tells an absent element from an empty one, which only
     /// matters to text. To a number or a boolean, nothing but whitespace is no
     /// value either way.
     #[inline]
-    fn append(&mut self, value: &[u8], is_missing: bool, plan: &ColumnPlan) -> Result<()> {
+    fn append(&mut self, value: &[u8], is_absent: bool, plan: &ColumnPlan) -> Result<bool> {
         match self {
             Self::Utf8(builder) => {
-                if !is_missing {
+                if !is_absent {
                     // The only place text is checked to be UTF-8: once per
                     // value, not once per piece.
                     builder.append_value(std::str::from_utf8(value)?);
-                } else if plan.nullable {
-                    builder.append_null();
-                } else {
-                    builder.append_value("");
                 }
-                Ok(())
+                Ok(!is_absent || append_if_null(plan, || builder.append_null()))
             }
             Self::Int8(builder) => append_int(builder, value, plan, "i8"),
             Self::UInt8(builder) => append_int(builder, value, plan, "u8"),
@@ -539,7 +597,7 @@ impl Values {
             Self::Microsecond(builder) => append_moment(builder, value, plan, Unit::Microsecond),
             Self::Nanosecond(builder) => append_moment(builder, value, plan, Unit::Nanosecond),
             // One value is an item. `Column::append_list` ends the list.
-            Self::List(lists) => lists.items.append(value, is_missing, plan),
+            Self::List(lists) => lists.items.append(value, is_absent, plan),
         }
     }
 }
@@ -556,18 +614,14 @@ fn append_int<T>(
     value: &[u8],
     plan: &ColumnPlan,
     type_name: &'static str,
-) -> Result<()>
+) -> Result<bool>
 where
     T: ArrowPrimitiveType,
     T::Native: atoi::FromRadix10SignedChecked + FromStr<Err = std::num::ParseIntError>,
 {
     let digits = value.trim_ascii();
     if digits.is_empty() {
-        if !plan.nullable {
-            return Err(missing(plan));
-        }
-        builder.append_null();
-        return Ok(());
+        return Ok(append_if_null(plan, || builder.append_null()));
     }
     // Not `atoi::atoi`, which reads the longest numeric prefix and drops the
     // rest: "3x" became 3. This one says how many bytes it used. Whatever it
@@ -580,7 +634,7 @@ where
             .map_err(|e: std::num::ParseIntError| invalid_number(plan, value, type_name, &e))?,
     };
     builder.append_value(number);
-    Ok(())
+    Ok(true)
 }
 
 #[inline]
@@ -590,18 +644,14 @@ fn append_float<T>(
     plan: &ColumnPlan,
     type_name: &'static str,
     cast: impl Fn(f64) -> T::Native,
-) -> Result<()>
+) -> Result<bool>
 where
     T: ArrowPrimitiveType,
     T::Native: fast_float2::FastFloat + Mul<Output = T::Native> + Add<Output = T::Native>,
 {
     let digits = value.trim_ascii();
     if digits.is_empty() {
-        if !plan.nullable {
-            return Err(missing(plan));
-        }
-        builder.append_null();
-        return Ok(());
+        return Ok(append_if_null(plan, || builder.append_null()));
     }
     let mut number: T::Native =
         fast_float2::parse(digits).map_err(|e| invalid_number(plan, value, type_name, &e))?;
@@ -612,7 +662,17 @@ where
         number = number + cast(offset);
     }
     builder.append_value(number);
-    Ok(())
+    Ok(true)
+}
+
+/// Returns whether a missing value is null.
+#[inline]
+fn append_if_null(plan: &ColumnPlan, append: impl FnOnce()) -> bool {
+    let is_null = matches!(plan.missing, Missing::Null);
+    if is_null {
+        append();
+    }
+    is_null
 }
 
 fn append_time<T: ArrowPrimitiveType>(
@@ -620,17 +680,13 @@ fn append_time<T: ArrowPrimitiveType>(
     value: &[u8],
     plan: &ColumnPlan,
     read: impl Fn(&[u8]) -> std::result::Result<T::Native, times::Problem>,
-) -> Result<()> {
+) -> Result<bool> {
     let text = value.trim_ascii();
     if text.is_empty() {
-        if !plan.nullable {
-            return Err(missing(plan));
-        }
-        builder.append_null();
-        return Ok(());
+        return Ok(append_if_null(plan, || builder.append_null()));
     }
     builder.append_value(read(text).map_err(|problem| invalid_time(plan, value, problem))?);
-    Ok(())
+    Ok(true)
 }
 
 fn append_moment<T: ArrowPrimitiveType<Native = i64>>(
@@ -638,14 +694,14 @@ fn append_moment<T: ArrowPrimitiveType<Native = i64>>(
     value: &[u8],
     plan: &ColumnPlan,
     unit: Unit,
-) -> Result<()> {
+) -> Result<bool> {
     let (Type::One(scalar) | Type::List(scalar)) = plan.data_type;
     let utc = matches!(scalar, Scalar::Timestamp(_));
     append_time(builder, value, plan, |text| times::moment(text, unit, utc))
 }
 
 #[inline]
-fn append_bool(builder: &mut BooleanBuilder, value: &[u8], plan: &ColumnPlan) -> Result<()> {
+fn append_bool(builder: &mut BooleanBuilder, value: &[u8], plan: &ColumnPlan) -> Result<bool> {
     let token = value.trim_ascii();
     let is_any = |words: &[&str]| {
         words
@@ -653,18 +709,16 @@ fn append_bool(builder: &mut BooleanBuilder, value: &[u8], plan: &ColumnPlan) ->
             .any(|word| token.eq_ignore_ascii_case(word.as_bytes()))
     };
     if token.is_empty() {
-        if !plan.nullable {
-            return Err(missing(plan));
-        }
-        builder.append_null();
-    } else if is_any(&["false", "0", "no", "n", "f", "off"]) {
+        return Ok(append_if_null(plan, || builder.append_null()));
+    }
+    if is_any(&["false", "0", "no", "n", "f", "off"]) {
         builder.append_value(false);
     } else if is_any(&["true", "1", "yes", "y", "t", "on"]) {
         builder.append_value(true);
     } else {
         return Err(invalid(plan, value, ParseKind::InvalidBoolean));
     }
-    Ok(())
+    Ok(true)
 }
 
 /// Whether `text` is a value of the type. For checking a config, not for the
@@ -676,12 +730,14 @@ pub(crate) fn converts(scalar: Scalar, text: &str) -> bool {
         path: String::new(),
         table: 0,
         data_type,
-        nullable: false,
+        missing: Missing::Error,
+        whitespace: Whitespace::Keep,
+        refuses_markup: false,
         scale: None,
         offset: None,
     };
     let mut values = Values::with_capacity(data_type, 1, text.len());
-    values.append(text.as_bytes(), false, &plan).is_ok()
+    matches!(values.append(text.as_bytes(), false, &plan), Ok(true))
 }
 
 pub(crate) fn arrow_type(data_type: Type) -> DataType {

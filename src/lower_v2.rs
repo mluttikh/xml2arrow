@@ -12,10 +12,10 @@ use arrow::datatypes::{DataType, Field, Schema};
 use crate::columns::arrow_type;
 use crate::config::DType;
 use crate::errors::{ConfigProblem, Error};
-use crate::mapping::{self, Mapping, Read, Scalar, Source, Step, Type, Whitespace};
+use crate::mapping::{self, Mapping, Read, Scalar, Source, Step, Type};
 use crate::plan::{
-    CellRules, Children, ColumnPlan, CounterPlan, DefaultValue, MappedPlan, MappedTable, Missing,
-    NumberPlan, Options, Plan, TablePlan, Take,
+    CellRules, Children, ColumnPlan, DefaultValue, Extras, Missing, Node, NodeId, NumberPlan,
+    OpenCounter, Options, Plan, TablePlan, Take, Whitespace,
 };
 use paths::{DOCUMENT, Paths, Spot, TakeMark};
 
@@ -67,14 +67,17 @@ impl From<Refused> for Error {
 pub(crate) fn lower(mapping: &Mapping) -> Result<Plan, Refused> {
     let mut lowering = Lowering {
         paths: Paths::new(),
+        is_tracked: (0..mapping.tables.len())
+            .map(|table| is_tracked(mapping, table))
+            .collect(),
         counters: Vec::new(),
+        open_counters: Vec::new(),
         written: Vec::new(),
     };
     let options = &mapping.options;
     let max_value_bytes = options.max_value_bytes.unwrap_or(usize::MAX);
 
     let mut tables = Vec::with_capacity(mapping.tables.len());
-    let mut mapped_tables = Vec::with_capacity(mapping.tables.len());
     let mut columns = Vec::new();
     let mut rules = Vec::new();
     for (index, table) in mapping.tables.iter().enumerate() {
@@ -96,26 +99,21 @@ pub(crate) fn lower(mapping: &Mapping) -> Result<Plan, Refused> {
                 (false, Field::new(&column.name, data_type, nullable))
             };
             let (is_value, field) = match &column.source {
-                Source::Key(of) => {
-                    let counter = lowering.counter(mapping, *of, None);
-                    number(NumberPlan::Key(counter), DataType::UInt64)
-                }
+                Source::Key(of) => number(lowering.key(mapping, *of), DataType::UInt64),
                 Source::Parent(of) => {
-                    let counter = lowering.counter(mapping, *of, None);
+                    let counter = lowering.open_counter(mapping, *of, None);
                     number(NumberPlan::Parent(counter), DataType::UInt64)
                 }
                 Source::Position { table: of, within } => {
-                    let counter = lowering.counter(mapping, *of, Some(within));
-                    number(NumberPlan::Position(counter), DataType::UInt32)
+                    number(lowering.position(mapping, *of, within), DataType::UInt32)
                 }
                 Source::ElementName => number(NumberPlan::ElementName, DataType::Utf8),
                 Source::Read(read) => {
                     let scopes = lowering.places(table, index, columns.len(), read);
                     let plan = column_plan(&column.name, index, read);
                     let field = plan.field.as_ref().clone();
-                    let mut cell = cell_rules(read, &plan, scopes, max_value_bytes);
-                    cell.is_simple = is_simple(table, read, &cell);
-                    rules.push(cell);
+                    let is_simple = is_simple(table, read);
+                    rules.push((!is_simple).then(|| cell_rules(read, scopes, max_value_bytes)));
                     columns.push(plan);
                     (true, field)
                 }
@@ -130,17 +128,14 @@ pub(crate) fn lower(mapping: &Mapping) -> Result<Plan, Refused> {
             *next += 1;
             *next - 1
         });
-        mapped_tables.push(MappedTable {
-            order: order.collect(),
-            keeps_name: numbers.contains(&NumberPlan::ElementName),
-            numbers,
-        });
         let paths: Vec<&str> = table.rows.iter().map(|rows| rows.path.as_str()).collect();
         tables.push(TablePlan {
             name: Arc::from(table.name.as_str()),
             path: paths.join(", "),
             schema: Arc::new(Schema::new(fields)),
-            counters: Vec::new(),
+            numbers,
+            order: order.collect(),
+            error_counter: None,
             columns: first..columns.len(),
             is_structural: table.columns.is_empty(),
         });
@@ -152,29 +147,33 @@ pub(crate) fn lower(mapping: &Mapping) -> Result<Plan, Refused> {
 
     let Lowering {
         paths,
+        is_tracked,
         counters,
+        open_counters,
         written,
     } = lowering;
     let mut compiled = paths.compile()?;
-    for (node, actions) in compiled.nodes.iter_mut().zip(&compiled.actions) {
-        if actions.plain.is_some() {
-            node.children = Children::default();
-        }
-        let only_reads = actions.forgets.is_empty()
-            && actions.restarts.is_empty()
-            && actions.counts.is_empty()
-            && actions.rows.is_empty()
-            && actions.whole.is_empty();
-        let mut takes = actions.takes.iter();
-        node.has_actions = !(only_reads && takes.all(|take| rules[take.column].is_simple));
-        if !node.has_actions {
-            for take in &actions.takes {
+    for (node, actions) in compiled.nodes.iter_mut().zip(&mut compiled.actions) {
+        // The columns that need no more than the common steps go to the node.
+        let is_simple = |take: &Take| rules[take.column].is_none();
+        let reads_text = |take: &Take| actions.text.iter().any(|text| text.column == take.column);
+        for take in actions.takes.iter().filter(|take| is_simple(take)) {
+            node.text.push(take.column);
+            // An attribute that is there is always read.
+            if reads_text(take) {
                 node.present.push(take.column);
             }
-            for take in &actions.text {
-                node.text.push(take.column);
-            }
         }
+        if (actions.text.iter()).any(|take| columns[take.column].refuses_markup) {
+            node.children = Children::default();
+            node.other = NodeId::REFUSED;
+        }
+        actions.takes.retain(|take| !is_simple(take));
+        actions.text.retain(|take| !is_simple(take));
+        node.row = actions.rows.first().copied();
+        actions.more_rows = actions.rows.iter().skip(1).copied().collect();
+        actions.rows.retain(|&table| is_tracked[table]);
+        node.has_actions = !actions.is_empty();
     }
     let is_lost = |written: &Written| written.spots.iter().all(|&spot| !compiled.reached[spot]);
     if let Some(lost) = written.into_iter().find(is_lost) {
@@ -185,30 +184,58 @@ pub(crate) fn lower(mapping: &Mapping) -> Result<Plan, Refused> {
             path: lost.path,
         });
     }
+    let needs_extras = compiled.nodes.iter().any(|node| node.has_actions)
+        || !compiled.choices.is_empty()
+        || !compiled.namespaces.is_empty();
+    let reads_attributes = |node: &Node| !node.attributes.is_empty();
     Ok(Plan {
         tables,
         columns,
-        nodes: compiled.nodes,
         options: Options {
             check_end_names: true,
             check_attributes: true,
             strip_namespaces: !options.names.literal,
-            trim_text: false,
+            trims_attributes: true,
             allow_truncated_input: options.accept_truncated,
             error_on_unmatched_fields: options.unmatched_is_error,
+            checks_all_references: false,
             max_value_bytes,
-            reads_attributes: true,
+            reads_attributes: compiled.nodes.iter().any(reads_attributes),
             has_stop_paths: !options.stop_after.is_empty(),
         },
-        mapped: Some(Box::new(MappedPlan {
-            actions: compiled.actions,
-            rules,
-            counters: counters.into_iter().map(|(_, plan)| plan).collect(),
-            choices: compiled.choices,
-            tables: mapped_tables,
-            namespaces: compiled.namespaces,
-        })),
+        nodes: compiled.nodes,
+        counters: counters.into_iter().map(|(table, _)| table).collect(),
+        extras: needs_extras.then(|| {
+            Box::new(Extras {
+                actions: compiled.actions,
+                rules,
+                counters: open_counters
+                    .into_iter()
+                    .map(|(table, within)| OpenCounter {
+                        table,
+                        is_key: within.is_none(),
+                    })
+                    .collect(),
+                choices: compiled.choices,
+                namespaces: compiled.namespaces,
+            })
+        }),
     })
+}
+
+/// Whether it matters which rows of a table are open. If they never lie inside
+/// each other, the rows around them know theirs without that: it is the one after
+/// those that are complete.
+fn is_tracked(mapping: &Mapping, table: usize) -> bool {
+    let rows = &mapping.tables[table].rows;
+    let is_asked = |of: usize, source: &Source| match source {
+        Source::Parent(around) => *around == table,
+        Source::ElementName => of == table,
+        _ => false,
+    };
+    let mut tables = mapping.tables.iter().enumerate();
+    !are_side_by_side(rows.iter().map(|rows| &rows.steps))
+        || tables.any(|(of, table)| table.columns.iter().any(|c| is_asked(of, &c.source)))
 }
 
 /// A table, and the element in which its rows are counted. `None` is a key,
@@ -217,7 +244,12 @@ type Counted = (usize, Option<Vec<Step>>);
 
 struct Lowering {
     paths: Paths,
-    counters: Vec<(Counted, CounterPlan)>,
+    /// See [`is_tracked`].
+    is_tracked: Vec<bool>,
+    /// For [`Plan::counters`].
+    counters: Vec<(usize, Vec<Step>)>,
+    /// For [`Extras::counters`].
+    open_counters: Vec<Counted>,
     written: Vec<Written>,
 }
 
@@ -230,28 +262,38 @@ struct Written {
 }
 
 impl Lowering {
-    /// The counter for the rows of a table. Columns that count the same share
-    /// one.
-    fn counter(&mut self, mapping: &Mapping, table: usize, within: Option<&Vec<Step>>) -> usize {
-        let counted = (table, within.cloned());
-        if let Some(known) = self
-            .counters
-            .iter()
-            .position(|(known, _)| *known == counted)
-        {
-            return known;
+    fn key(&mut self, mapping: &Mapping, table: usize) -> NumberPlan {
+        match self.is_tracked[table] {
+            true => NumberPlan::OpenKey(self.open_counter(mapping, table, None)),
+            false => NumberPlan::Key(table),
         }
-        let counter = self.counters.len();
-        for rows in &mapping.tables[table].rows {
-            let spot = self.paths.follow(DOCUMENT, &rows.steps);
-            push_new(&mut self.paths.marks(spot).counts, counter);
+    }
+
+    fn position(&mut self, mapping: &Mapping, table: usize, within: &[Step]) -> NumberPlan {
+        if self.is_tracked[table] {
+            return NumberPlan::OpenPosition(self.open_counter(mapping, table, Some(within)));
         }
-        if let Some(within) = within {
+        let (counter, is_new) = index_of(&mut self.counters, (table, within.to_vec()));
+        if is_new {
             let spot = self.paths.follow(DOCUMENT, within);
-            self.paths.marks(spot).restarts.push(counter);
+            self.paths.marks(spot).node_restarts.push(counter);
         }
-        let is_key = within.is_none();
-        self.counters.push((counted, CounterPlan { table, is_key }));
+        NumberPlan::Position { table, counter }
+    }
+
+    fn open_counter(&mut self, mapping: &Mapping, table: usize, within: Option<&[Step]>) -> usize {
+        let counted = (table, within.map(<[Step]>::to_vec));
+        let (counter, is_new) = index_of(&mut self.open_counters, counted);
+        if is_new {
+            for rows in &mapping.tables[table].rows {
+                let spot = self.paths.follow(DOCUMENT, &rows.steps);
+                push_new(&mut self.paths.marks(spot).counts, counter);
+            }
+            if let Some(within) = within {
+                let spot = self.paths.follow(DOCUMENT, within);
+                self.paths.marks(spot).restarts.push(counter);
+            }
+        }
         counter
     }
 
@@ -312,10 +354,25 @@ impl Lowering {
     }
 }
 
+/// Where an item is in a list, and whether it was added for that. Columns that
+/// count the same share a counter.
+fn index_of<T: PartialEq>(list: &mut Vec<T>, item: T) -> (usize, bool) {
+    if let Some(known) = list.iter().position(|known| *known == item) {
+        return (known, false);
+    }
+    list.push(item);
+    (list.len() - 1, true)
+}
+
 fn push_new<T: PartialEq>(list: &mut Vec<T>, item: T) {
     if !list.contains(&item) {
         list.push(item);
     }
+}
+
+fn is_text(data_type: Type) -> bool {
+    let (Type::One(scalar) | Type::List(scalar)) = data_type;
+    scalar == Scalar::Plain(DType::Utf8)
 }
 
 fn column_plan(name: &str, table: usize, read: &Read) -> ColumnPlan {
@@ -325,37 +382,53 @@ fn column_plan(name: &str, table: usize, read: &Read) -> ColumnPlan {
         push_new(&mut places, place.to_string());
     }
     let data_type = read.data_type;
-    ColumnPlan {
+    let mut plan = ColumnPlan {
         field: Arc::new(Field::new(name, arrow_type(data_type), nullable)),
         path: places.join(", "),
         table,
         data_type,
-        nullable,
+        missing: match nullable {
+            true => Missing::Null,
+            false => Missing::Error,
+        },
+        whitespace: match read.whitespace {
+            _ if !is_text(data_type) => Whitespace::Ignore,
+            mapping::Whitespace::Keep => Whitespace::Keep,
+            mapping::Whitespace::Trim => Whitespace::Trim,
+        },
+        refuses_markup: read.text == mapping::Text::Plain,
         scale: read.scale,
         offset: read.offset,
+    };
+    if let mapping::Missing::Default(text) = &read.missing {
+        let default = ColumnPlan {
+            field: Arc::clone(&plan.field),
+            path: plan.path.clone(),
+            missing: Missing::Error,
+            scale: None,
+            offset: None,
+            ..plan
+        };
+        plan.missing = Missing::Default(Box::new(DefaultValue {
+            text: text.as_bytes().to_vec(),
+            plan: default,
+        }));
     }
+    plan
 }
 
-fn cell_rules(
-    read: &Read,
-    plan: &ColumnPlan,
-    scopes: Vec<usize>,
-    max_value_bytes: usize,
-) -> CellRules {
-    let (Type::One(scalar) | Type::List(scalar)) = plan.data_type;
-    let is_text = scalar == Scalar::Plain(DType::Utf8);
+fn cell_rules(read: &Read, scopes: Vec<usize>, max_value_bytes: usize) -> CellRules {
+    let is_text = is_text(read.data_type);
     CellRules {
-        // Decided last, because it depends on the others.
-        is_simple: false,
         scopes,
         is_text,
-        is_list: matches!(plan.data_type, Type::List(_)),
+        is_list: matches!(read.data_type, Type::List(_)),
         // Around a number or boolean whitespace never matters, except that
         // `null_values` are compared with what is left. Trimmed, a blank
         // element is an empty one, and may be followed by one with a value.
         whitespace: match is_text || !read.null_values.is_empty() {
             true => read.whitespace,
-            false => Whitespace::Trim,
+            false => mapping::Whitespace::Trim,
         },
         on_repeat: read.on_repeat,
         max_value_bytes,
@@ -365,25 +438,13 @@ fn cell_rules(
             .map(|text| text.as_bytes().to_vec())
             .collect(),
         invalid_is_missing: read.invalid_is_missing,
-        missing: match &read.missing {
-            mapping::Missing::Error => Missing::Error,
-            mapping::Missing::Null => Missing::Null,
-            mapping::Missing::Default(text) => Missing::Default(Box::new(DefaultValue {
-                text: text.as_bytes().to_vec(),
-                plan: ColumnPlan {
-                    field: Arc::clone(&plan.field),
-                    path: plan.path.clone(),
-                    scale: None,
-                    offset: None,
-                    ..*plan
-                },
-            })),
-        },
     }
 }
 
-/// See [`CellRules::is_simple`].
-fn is_simple(table: &mapping::Table, read: &Read, rules: &CellRules) -> bool {
+/// Whether the common steps can take care of a column: every value is either the
+/// only one in its row or an error, it comes from inside the row, and rows and
+/// matches never lie inside each other. Nearly all columns are like that.
+fn is_simple(table: &mapping::Table, read: &Read) -> bool {
     let in_attributes = read.places.iter().filter(|p| p.attribute.is_some()).count();
     let places_are_simple = match in_attributes {
         0 => {
@@ -395,11 +456,11 @@ fn is_simple(table: &mapping::Table, read: &Read, rules: &CellRules) -> bool {
     };
     places_are_simple
         && are_side_by_side(table.rows.iter().map(|rows| &rows.steps))
-        && rules.scopes.is_empty()
-        && !rules.is_list
-        && rules.on_repeat == mapping::OnRepeat::Error
-        && rules.null_values.is_empty()
-        && !rules.invalid_is_missing
+        && read.places.iter().all(|place| place.shared.is_none())
+        && matches!(read.data_type, Type::One(_))
+        && read.on_repeat == mapping::OnRepeat::Error
+        && read.null_values.is_empty()
+        && !read.invalid_is_missing
 }
 
 /// Whether the elements that these paths find never lie inside each other. Then
@@ -1030,7 +1091,8 @@ tables:
 
     fn is_simple(yaml: &str) -> bool {
         let plan = lower(&Mapping::from_yaml(yaml).unwrap_or_else(|e| panic!("{e:?}\n{yaml}")));
-        plan.unwrap().mapped.unwrap().rules[0].is_simple
+        let extras = plan.unwrap().extras;
+        extras.is_none_or(|extras| extras.rules[0].is_none())
     }
 
     #[rstest]
