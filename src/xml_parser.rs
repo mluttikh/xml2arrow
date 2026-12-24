@@ -946,6 +946,14 @@ fn parse_attributes_mapped(
         if id == NodeId::UNKNOWN {
             continue;
         }
+        let raw = attribute.value.as_ref();
+        if !raw
+            .iter()
+            .any(|b| matches!(b, b'&' | b'\t' | b'\r' | b'\n'))
+        {
+            engine.plain_attribute_mapped(id, raw)?;
+            continue;
+        }
         engine.begin_attribute_mapped(id)?;
         let normalize = |raw: &[u8], engine: &mut Engine, literal| {
             let part = Attribute {
@@ -957,7 +965,6 @@ fn parse_attributes_mapped(
                 .map_err(Error::from_reader)?;
             engine.attribute_value_mapped(id, value.as_bytes(), literal)
         };
-        let raw = attribute.value.as_ref();
         if raw.contains(&b'&') {
             // Once a reference is resolved, its whitespace looks like any
             // other. So whitespace goes on its own, and the rest as if it were
@@ -965,10 +972,8 @@ fn parse_attributes_mapped(
             for part in raw.chunk_by(|a, b| a.is_ascii_whitespace() == b.is_ascii_whitespace()) {
                 normalize(part, engine, part[0].is_ascii_whitespace())?;
             }
-        } else if raw.iter().any(|b| matches!(b, b'\t' | b'\r' | b'\n')) {
-            normalize(raw, engine, true)?;
         } else {
-            engine.attribute_value_mapped(id, raw, true)?;
+            normalize(raw, engine, true)?;
         }
     }
     Ok(())

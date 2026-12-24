@@ -26,8 +26,9 @@ pub(crate) struct Plan {
     /// The path tree; `NodeId::ROOT` is the document itself.
     pub nodes: Vec<Node>,
     pub options: Options,
-    /// Set if the version 2 rules apply. Then [`Node`] only holds the tree and
-    /// `stops`, and everything else to do is in here.
+    /// Set if the version 2 rules apply. Then [`Node`] only holds the tree,
+    /// `stops` and the [simple](CellRules::is_simple) columns, and everything else
+    /// to do is in here.
     pub mapped: Option<Box<MappedPlan>>,
 }
 
@@ -103,6 +104,10 @@ pub(crate) struct Node {
     pub ends_row: Option<usize>,
     /// Whether the parse is done after this element.
     pub stops: bool,
+    /// Only in version 2: whether what to do is in [`Actions`]. If not, there are
+    /// only simple columns here. Those are in `present`, and in `text` as well if
+    /// they take the element's text.
+    pub has_actions: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -189,7 +194,8 @@ pub(crate) struct MappedPlan {
 /// tag undoes what has to be undone and completes the `rows`.
 #[derive(Default)]
 pub(crate) struct Actions {
-    /// A column that reads its text and accepts no elements in there.
+    /// A column that reads its text and accepts no elements in there. The node
+    /// then has no children, so this is only asked when none was found.
     pub plain: Option<usize>,
     /// Columns that remember a value from inside this element, for as long as it
     /// is open. With which of their scopes that is.
@@ -246,6 +252,10 @@ pub(crate) enum Choice {
 
 /// How the text of a column becomes its value.
 pub(crate) struct CellRules {
+    /// Whether every value is either the only one in its row or an error, and
+    /// rows and matches never lie inside each other. Nearly all columns are like
+    /// that, and the engine has a short way for them.
+    pub is_simple: bool,
     /// The elements the column shares with its rows, for values from outside the
     /// row, as how deep each of them lies.
     pub scopes: Vec<usize>,
