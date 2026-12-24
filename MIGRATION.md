@@ -360,6 +360,8 @@ path can still name `@xmlns:id` in full.
   completion and checks in an editor.
 - A `Config` still is version 1 only. For a version 2 file its error now names these
   functions.
+- A `Config` remembers what its file has under a `metadata` key of your own.
+  `Config::to_yaml_file` and `tools::migrate` write it again. It used to be lost.
 - `Error` has a new variant, `ConfigProblems`, only for version 2 files.
 - Three error messages also name the version 2 option in their advice:
   `TruncatedInput`, `ValueTooLarge`, and `UnmatchedFields` if there is a stop path.

@@ -94,6 +94,8 @@ block!(RawFile {
     tables = "tables": Entries<RawTable>,
     defaults = "defaults": RawDefaults,
     options = "options": RawOptions,
+    // The user's own data, whatever it is. Nothing here is looked at.
+    metadata = "metadata": IgnoredAny,
 });
 
 block!(RawTable {

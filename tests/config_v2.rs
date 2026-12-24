@@ -196,6 +196,26 @@ fn files_that_cannot_be_read_keep_their_errors() {
     assert!(matches!(missing, Some(Error::Io(_))));
 }
 
+/// The user's own data can be anything, and only has a place at the top.
+#[rstest]
+#[case("metadata:")]
+#[case("metadata: some text")]
+#[case("metadata: {owner: me, rows: [1, {deep: ~}], 12: !unit nm}")]
+#[case("metadata: {a: 1, a: 2}")]
+fn metadata_is_not_looked_at(#[case] metadata: &str) {
+    let yaml = format!("{VERSION_2}{metadata}\n");
+    let parser = Parser::from_yaml_str(&yaml).unwrap();
+    let expected = Parser::from_yaml_str(VERSION_2).unwrap();
+    let xml = b"<data><item><v>1</v></item></data>";
+    assert_eq!(
+        parser.parse_slice(xml).unwrap(),
+        expected.parse_slice(xml).unwrap()
+    );
+
+    let twice = error_of(&format!("{yaml}{metadata}\n")).to_string();
+    assert!(twice.contains("'metadata' is written twice"), "{twice}");
+}
+
 /// A `Config` is version 1. It says where to go with another file.
 #[rstest]
 #[case("2-preview")]

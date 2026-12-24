@@ -82,6 +82,7 @@ tables:
 | `tables` | required | Table name → table. At least one |
 | `defaults` | optional | Column settings for the whole file, see [Defaults](#defaults) |
 | `options` | optional | How to read the document, see [Options](#options) |
+| `metadata` | optional | Your own data, such as an owner or the versions of the document a config is for. It can hold anything, and xml2arrow does not look at it |
 
 A table:
 
@@ -92,7 +93,7 @@ A table:
 | `defaults` | optional | Column settings for this table |
 
 - Tables and columns come out in the order they are written.
-- An unknown key is an error, at every level.
+- An unknown key is an error, at every level except inside `metadata`.
 - Writing a table or column name twice is an error.
 - Names may hold any character but must not be empty.
 - A file without `version`, or with `version: 1`, is a version 1 file. It loads
