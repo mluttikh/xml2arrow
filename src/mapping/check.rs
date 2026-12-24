@@ -9,8 +9,8 @@ use super::yaml::{
     Entries, Paths, RawBlock, RawColumn, RawDefaults, RawFile, RawOptions, RawTable,
 };
 use super::{
-    At, Column, Hint, Info, Kind, Mapping, Missing, Names, OnRepeat, Options, Place, Problem, Read,
-    Rows, Scalar, Source, Step, Table, Text, Type, Unit, Whitespace,
+    At, Column, Hint, Kind, Mapping, Missing, Names, OnRepeat, Options, Place, Problem, Read, Rows,
+    Scalar, Source, Step, Table, Text, Type, Unit, Whitespace,
 };
 use crate::columns;
 use crate::config::DType;
@@ -335,18 +335,13 @@ impl Checker {
         rows: Option<&[Rows]>,
         info: Option<Option<String>>,
     ) -> Option<Source> {
-        let words = [
-            ("element", Info::Element),
-            ("line", Info::Line),
-            ("byte", Info::Byte),
-            ("document", Info::Document),
-        ];
-        let info = self.word(at, "info", info, &words)?;
-        if info == Info::Element && rows?.iter().any(|rows| rows.steps.is_empty()) {
-            let expected = "line, byte or document for a row that is the whole document";
-            return self.not_one_of(at, "info", "element".to_string(), expected);
+        self.word(at, "info", info, &[("element", ())])?;
+        if rows?.iter().any(|rows| rows.steps.is_empty()) {
+            let on = "in a table whose row is the whole document".to_string();
+            self.report(at, Kind::NoEffect { key: "info", on });
+            return None;
         }
-        Some(Source::Info(info))
+        Some(Source::ElementName)
     }
 
     // --- References to tables ---
@@ -870,7 +865,10 @@ impl Checker {
     ) -> Option<T> {
         let (last, before) = words.split_last().expect("there are words to choose from");
         let before: Vec<&str> = before.iter().map(|(word, _)| *word).collect();
-        let expected = format!("{} or {}", before.join(", "), last.0);
+        let expected = match &before[..] {
+            [] => last.0.to_string(),
+            _ => format!("{} or {}", before.join(", "), last.0),
+        };
         self.word_among(at, key, value, words, &expected)
     }
 
@@ -933,11 +931,7 @@ impl Checker {
     }
 
     fn whitespace(&mut self, at: &At, value: Option<Option<String>>) -> Option<Whitespace> {
-        let words = [
-            ("trim", Whitespace::Trim),
-            ("keep", Whitespace::Keep),
-            ("collapse", Whitespace::Collapse),
-        ];
+        let words = [("trim", Whitespace::Trim), ("keep", Whitespace::Keep)];
         self.word(at, "whitespace", value, &words)
     }
 
@@ -1372,8 +1366,7 @@ tables:
     #[case("/r/**/deep", "{parent: deep}", Source::Parent(1))]
     #[case("/r/**/x", "{parent: t}", Source::Parent(4))]
     #[case("/a", "{parent: doc}", Source::Parent(3))]
-    #[case("/a", "{info: element}", Source::Info(Info::Element))]
-    #[case("/", "{info: document}", Source::Info(Info::Document))]
+    #[case("/a", "{info: element}", Source::ElementName)]
     fn rows_are_numbered(#[case] rows: &str, #[case] block: &str, #[case] expected: Source) {
         assert_eq!(column(rows, block), expected);
     }
@@ -1494,7 +1487,7 @@ tables:
     #[case("t: {rows: /a, columns: {}, defaults: {type: int8, whitespace: strip}}", &[
         "Unknown key 'type' in 'defaults' of table 't'; the keys here are whitespace, text, \
          on_repeat, on_invalid, null_values",
-        "'whitespace' in 'defaults' of table 't' must be trim, keep or collapse, not 'strip'",
+        "'whitespace' in 'defaults' of table 't' must be trim or keep, not 'strip'",
     ])]
     fn tables_are_checked(#[case] tables: &str, #[case] expected: &[&str]) {
         let yaml = format!("version: 2-preview\ntables: {{{tables}}}");
@@ -1632,7 +1625,13 @@ tables:
     #[case(
         "/",
         "{info: element}",
-        "'info' in column 'v' in table 't' must be line, byte or document for a row that is the whole document, not 'element'"
+        "Column 'v' in table 't' sets 'info', which has no effect in a table whose row is the whole \
+         document"
+    )]
+    #[case(
+        "/r/a",
+        "{info: line}",
+        "'info' in column 'v' in table 't' must be element, not 'line'"
     )]
     // Paths out of the row.
     #[case("/r/a", "../../../@x", "it leads above the top of the document")]

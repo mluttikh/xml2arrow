@@ -333,10 +333,16 @@ impl Parser {
         reader: R,
         options: BatchOptions,
     ) -> BatchStream<'_, ReaderSource<R>> {
-        let counts = self.inner.plan.tracks_position();
-        let mut reader = Reader::from_reader(LineReader::new(reader, counts));
+        let mut reader = Reader::from_reader(reader);
         self.configure_reader(&mut reader);
-        BatchStream::new(self.clone(), ReaderSource::new(reader), options)
+        BatchStream::new(
+            self.clone(),
+            ReaderSource {
+                reader,
+                buf: Vec::with_capacity(4096),
+            },
+            options,
+        )
     }
 
     /// Zero-copy variant of [`Parser::parse_batches`] for XML already in
@@ -351,7 +357,7 @@ impl Parser {
     ) -> BatchStream<'a, SliceSource<'a>> {
         let mut reader = Reader::from_reader(xml);
         self.configure_reader(&mut reader);
-        BatchStream::new(self.clone(), SliceSource::new(reader, xml), options)
+        BatchStream::new(self.clone(), SliceSource { reader }, options)
     }
 
     /// Streams a reader into batches through a parser the stream **owns**,
@@ -393,10 +399,16 @@ impl Parser {
         reader: R,
         options: BatchOptions,
     ) -> BatchStream<'static, ReaderSource<R>> {
-        let counts = self.inner.plan.tracks_position();
-        let mut reader = Reader::from_reader(LineReader::new(reader, counts));
+        let mut reader = Reader::from_reader(reader);
         self.configure_reader(&mut reader);
-        BatchStream::new(self, ReaderSource::new(reader), options)
+        BatchStream::new(
+            self,
+            ReaderSource {
+                reader,
+                buf: Vec::with_capacity(4096),
+            },
+            options,
+        )
     }
 
     /// Owned counterpart of [`Parser::parse_single_table`]: a
@@ -532,11 +544,6 @@ impl Parser {
     /// The loop stops at the first error, with the reader still at the event
     /// that caused it. So the byte position can be added here, once.
     pub(crate) fn read(&self, xml: impl BufRead, engine: &mut Engine) -> Result<()> {
-        if engine.tracks_position() {
-            let mut reader = Reader::from_reader(LineReader::new(xml, true));
-            self.configure_reader(&mut reader);
-            return process_tracked(ReaderSource::new(reader), engine);
-        }
         let mut reader = Reader::from_reader(xml);
         self.configure_reader(&mut reader);
         let plan = &self.inner.plan;
@@ -555,9 +562,6 @@ impl Parser {
     pub(crate) fn read_slice(&self, xml: &[u8], engine: &mut Engine) -> Result<()> {
         let mut reader = Reader::from_reader(xml);
         self.configure_reader(&mut reader);
-        if engine.tracks_position() {
-            return process_tracked(SliceSource::new(reader, xml), engine);
-        }
         let plan = &self.inner.plan;
         if plan.mapped.is_some() {
             engine.start_document_mapped();
@@ -1107,23 +1111,6 @@ fn process_xml_events_slice<const READ_ATTRIBUTES: bool, const MAPPED: bool>(
     }
 }
 
-/// The event loop for a config that asks where its rows are.
-#[inline(never)]
-fn process_tracked(mut source: impl EventSource, engine: &mut Engine) -> Result<()> {
-    engine.start_document_mapped();
-    let decoder = source.decoder();
-    loop {
-        let (byte, lines) = source.position();
-        engine.set_position(byte, lines);
-        let event = source.read_event().map_err(Error::from_reader);
-        match event.and_then(|event| step_mapped(event, decoder, engine)) {
-            Ok(LoopAction::Continue) => {}
-            Ok(LoopAction::Break) => return Ok(()),
-            Err(error) => return Err(error.with_position(source.buffer_position())),
-        }
-    }
-}
-
 // === Streaming (batched) output ===
 //
 // The collect-everything entry points above accumulate the whole document
@@ -1239,98 +1226,14 @@ pub trait EventSource: sealed::Sealed {
     fn decoder(&self) -> Decoder;
     #[doc(hidden)]
     fn buffer_position(&self) -> u64;
-    /// Where the next event starts: its byte offset, and the number of line
-    /// breaks before it.
-    #[doc(hidden)]
-    fn position(&mut self) -> (u64, u64);
-}
-
-/// Counts the bytes and line breaks that a reader passes on. The events do not
-/// tell: quick-xml leaves out the line break in `</a\n>`, and the byte order mark
-/// in its positions.
-struct LineReader<R> {
-    inner: R,
-    counts: bool,
-    bytes: u64,
-    lines: u64,
-}
-
-impl<R> LineReader<R> {
-    fn new(inner: R, counts: bool) -> Self {
-        Self {
-            inner,
-            counts,
-            bytes: 0,
-            lines: 0,
-        }
-    }
-
-    fn count(&mut self, bytes: u64, lines: u64) {
-        self.bytes += bytes;
-        self.lines += lines;
-    }
-}
-
-const BYTE_ORDER_MARK: &[u8] = "\u{feff}".as_bytes();
-
-/// Where the first tag is, if nothing but a byte order mark comes before it.
-fn after_byte_order_mark(start: &[u8]) -> u64 {
-    match start.starts_with(BYTE_ORDER_MARK) {
-        true => BYTE_ORDER_MARK.len() as u64,
-        false => 0,
-    }
-}
-
-impl<R: BufRead> std::io::Read for LineReader<R> {
-    fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
-        let count = self.inner.read(buffer)?;
-        if self.counts {
-            self.count(count as u64, line_breaks(&buffer[..count]));
-        }
-        Ok(count)
-    }
-}
-
-impl<R: BufRead> BufRead for LineReader<R> {
-    #[inline]
-    fn fill_buf(&mut self) -> std::io::Result<&[u8]> {
-        self.inner.fill_buf()
-    }
-
-    #[inline]
-    fn consume(&mut self, amount: usize) {
-        // What is consumed was seen before, so this is still there and reads
-        // nothing new.
-        if self.counts
-            && amount > 0
-            && let Ok(buffer) = self.inner.fill_buf()
-        {
-            let lines = line_breaks(&buffer[..amount]);
-            self.count(amount as u64, lines);
-        }
-        self.inner.consume(amount);
-    }
-}
-
-fn line_breaks(bytes: &[u8]) -> u64 {
-    bytes.iter().map(|byte| u64::from(*byte == b'\n')).sum()
 }
 
 /// Buffered [`EventSource`] over any `BufRead` (files, sockets,
 /// decompression adapters). Each event is copied into a reusable buffer —
 /// required for streaming readers, same trade-off as [`Parser::parse`].
 pub struct ReaderSource<R: BufRead> {
-    reader: Reader<LineReader<R>>,
+    reader: Reader<R>,
     buf: Vec<u8>,
-}
-
-impl<R: BufRead> ReaderSource<R> {
-    fn new(reader: Reader<LineReader<R>>) -> Self {
-        Self {
-            reader,
-            buf: Vec::with_capacity(4096),
-        }
-    }
 }
 
 impl<R: BufRead> sealed::Sealed for ReaderSource<R> {}
@@ -1348,37 +1251,12 @@ impl<R: BufRead> EventSource for ReaderSource<R> {
     fn buffer_position(&self) -> u64 {
         self.reader.buffer_position()
     }
-
-    fn position(&mut self) -> (u64, u64) {
-        let source = self.reader.get_mut();
-        if source.bytes == 0 {
-            // An error here comes again when the event is read.
-            return (source.fill_buf().map_or(0, after_byte_order_mark), 0);
-        }
-        (source.bytes, source.lines)
-    }
 }
 
 /// Zero-copy [`EventSource`] over an in-memory byte slice; events borrow
 /// directly from the input, same trade-off as [`Parser::parse_slice`].
 pub struct SliceSource<'x> {
     reader: Reader<&'x [u8]>,
-    /// What [`EventSource::position`] has not looked at yet, and the bytes and
-    /// line breaks before that.
-    rest: &'x [u8],
-    bytes: u64,
-    lines: u64,
-}
-
-impl<'x> SliceSource<'x> {
-    fn new(reader: Reader<&'x [u8]>, xml: &'x [u8]) -> Self {
-        Self {
-            reader,
-            rest: xml,
-            bytes: 0,
-            lines: 0,
-        }
-    }
 }
 
 impl sealed::Sealed for SliceSource<'_> {}
@@ -1394,19 +1272,6 @@ impl EventSource for SliceSource<'_> {
 
     fn buffer_position(&self) -> u64 {
         self.reader.buffer_position()
-    }
-
-    fn position(&mut self) -> (u64, u64) {
-        // The reader's own slice is what it has not read.
-        let read = self.rest.len() - self.reader.get_ref().len();
-        let (read, rest) = self.rest.split_at(read);
-        self.bytes += read.len() as u64;
-        self.lines += line_breaks(read);
-        self.rest = rest;
-        if self.bytes == 0 {
-            return (after_byte_order_mark(rest), 0);
-        }
-        (self.bytes, self.lines)
     }
 }
 
@@ -1514,13 +1379,6 @@ impl<'p, S: EventSource> BatchStream<'p, S> {
         }
         item
     }
-
-    #[inline(never)]
-    fn note_position(&mut self) {
-        let (byte, lines) = self.source.position();
-        self.engine.set_position(byte, lines);
-    }
-
     /// Yields the next non-empty leftover table during the drain phase,
     /// advancing to `Done` when none remain.
     fn drain_next(&mut self) -> Option<Result<TableBatch>> {
@@ -1558,11 +1416,6 @@ impl<'p, S: EventSource> Iterator for BatchStream<'p, S> {
         {
             return Some(self.flush_full_table(table_idx));
         }
-        // From here on it is noted after each step, so that version 1 does not
-        // have to ask for every event.
-        if self.engine.tracks_position() {
-            self.note_position();
-        }
         loop {
             match self.state {
                 StreamState::Done => return None,
@@ -1581,13 +1434,8 @@ impl<'p, S: EventSource> Iterator for BatchStream<'p, S> {
                     // Keep the surrounding read/Break discipline in lockstep
                     // with `process_xml_events` / `process_xml_events_slice`.
                     let plan = &self.parser.inner.plan;
-                    let handled = if let Some(mapped) = &plan.mapped {
-                        let tracks_position = mapped.tracks_position;
-                        let handled = step_mapped(event, self.decoder, &mut self.engine);
-                        if tracks_position && handled.is_ok() {
-                            self.note_position();
-                        }
-                        handled
+                    let handled = if plan.mapped.is_some() {
+                        step_mapped(event, self.decoder, &mut self.engine)
                     } else if plan.options.reads_attributes {
                         handle_event::<true, false>(event, self.decoder, &mut self.engine)
                     } else {

@@ -218,9 +218,6 @@ A column is a path, or a block with exactly one of these keys:
 | `parent: folders` | uint64, nullable | The number of the nearest `folders` row *around* this one. Null if there is none |
 | `position: stations` | uint32 | The same row, but counted from 0 within its parent element |
 | `info: element` | string | The name of the row's element, without its prefix unless `names: literal`. Not for `rows: /` |
-| `info: line` | uint64 | The line on which the row starts, from 1. A line ends with a line feed |
-| `info: byte` | uint64 | The byte offset of the `<` of the row. A byte order mark counts as 3 bytes |
-| `info: document` | uint32 | Which document of a session, from 0. Otherwise 0 |
 
 `unit: ../@unit` is short for `unit: {path: ../@unit}`.
 
@@ -261,7 +258,7 @@ These go with `path`:
 | `type` | see below | `string` |
 | `nullable` | `true`, `false` | `false` |
 | `default` | a value of the column's type | none |
-| `whitespace` | `trim`, `keep`, `collapse` | `trim` |
+| `whitespace` | `trim`, `keep` | `trim` |
 | `text` | `plain`, `own`, `all` | `plain` |
 | `on_repeat` | `error`, `first`, `last` | `error` |
 | `on_invalid` | `error`, `missing` | `error` |
@@ -322,9 +319,9 @@ In this order:
    Matches for one column and row that lie *inside each other*, such as
    `<title>a<title>b</title></title>` with `**/title`, are always an error, also with
    `first` and `last`. Only an element and its own attributes may both match.
-4. **Whitespace.** `trim` removes it at both ends, `keep` leaves it, `collapse`
-   trims and makes one space of every run. Whitespace written as CDATA or as a
-   character reference stays. The same rule holds for attributes. For other types than `string`, whitespace at the ends never matters.
+4. **Whitespace.** `trim` removes it at both ends, `keep` leaves it. Whitespace
+   written as CDATA or as a character reference stays. The same rule holds for
+   attributes. For other types than `string`, whitespace at the ends never matters.
 5. **Missing or not.** A value is missing if
    - there is no such element or attribute,
    - the text is empty or blank and the type is not `string`, also if it is written

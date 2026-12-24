@@ -455,7 +455,6 @@ impl Reading {
             Whitespace::Keep if piece.is_empty() => Ok(()),
             Whitespace::Keep => self.store(piece, rules),
             Whitespace::Trim => self.push_trimmed(piece, rules),
-            Whitespace::Collapse => self.push_collapsed(piece, rules),
         }
     }
 
@@ -477,19 +476,6 @@ impl Reading {
         // Past the limit, putting it back is refused whatever its length.
         if self.held_whitespace.len() <= rules.max_value_bytes {
             self.held_whitespace.extend_from_slice(trailing);
-        }
-        Ok(())
-    }
-
-    fn push_collapsed(&mut self, piece: &[u8], rules: &CellRules) -> Result<(), Refusal> {
-        for (index, word) in piece.split(u8::is_ascii_whitespace).enumerate() {
-            // Between any two parts of the split there was whitespace.
-            if index > 0 && !self.is_at_start() && self.held_whitespace.is_empty() {
-                self.held_whitespace.push(b' ');
-            }
-            if !word.is_empty() {
-                self.store(word, rules)?;
-            }
         }
         Ok(())
     }

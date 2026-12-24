@@ -15,7 +15,7 @@ use std::sync::Arc;
 use arrow::datatypes::{FieldRef, SchemaRef};
 use fxhash::FxHashMap;
 
-use crate::mapping::{Info, OnRepeat, Type, Whitespace};
+use crate::mapping::{OnRepeat, Type, Whitespace};
 
 /// Everything `Parser::new` compiles, immutable and shared by all its parses.
 pub(crate) struct Plan {
@@ -153,14 +153,6 @@ impl NodeId {
 }
 
 impl Plan {
-    /// Whether the reader has to say where in the document it is.
-    #[inline]
-    pub fn tracks_position(&self) -> bool {
-        self.mapped
-            .as_ref()
-            .is_some_and(|mapped| mapped.tracks_position)
-    }
-
     /// The node, or `None` for [`NodeId::UNKNOWN`]. One bounds check answers
     /// both whether the element is known and where its node is.
     #[inline]
@@ -184,8 +176,6 @@ pub(crate) struct MappedPlan {
     /// The namespaces that paths name. If there are none, the declarations in a
     /// document do not matter.
     pub namespaces: Vec<Arc<str>>,
-    /// Whether the reader has to say where in the document it is.
-    pub tracks_position: bool,
 }
 
 /// What to do at an element or attribute.
@@ -293,25 +283,26 @@ pub(crate) struct CounterPlan {
 }
 
 pub(crate) struct MappedTable {
-    /// The columns that are filled from a counter, or know where the row is.
+    /// The columns that are filled from a counter, or say what the row is called.
     pub numbers: Vec<NumberPlan>,
     /// The arrays of a batch are made in the order numbers, values. This says
     /// which of them comes first, second and so on in the schema.
     pub order: Vec<usize>,
-    /// Whether a column says where the row starts, or what it is called.
-    pub keeps_start: bool,
+    /// Whether a column says what the row's element is called.
+    pub keeps_name: bool,
 }
 
 /// A column whose value is not read from the document. The number is that of the
 /// counter.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 pub(crate) enum NumberPlan {
     /// The row that this one is, or lies in.
     Key(usize),
     /// The nearest row around this one, or null.
     Parent(usize),
     Position(usize),
-    Info(Info),
+    /// Not a number, but filled in the same way.
+    ElementName,
 }
 
 /// Column numbers. Nearly always none or one, which then need no allocation and
