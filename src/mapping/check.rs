@@ -628,11 +628,13 @@ impl Checker {
     fn places(&mut self, at: &At, paths: &[String], rows: &[Rows]) -> Option<Places> {
         let mut places: Vec<Place> = Vec::new();
         let mut leads_to = Vec::new();
+        let mut outside = Vec::new();
         let mut is_complete = true;
         for text in paths {
             let found = self.path(at, "path", text).map(|path| {
+                let of_row = |row| Some(place(&path, row, rows).transpose()?.map(|p| (row, p)));
                 (0..rows.len())
-                    .filter_map(|row| place(&path, row, rows).transpose())
+                    .filter_map(of_row)
                     .collect::<Result<Vec<_>, _>>()
             });
             match found {
@@ -643,28 +645,70 @@ impl Checker {
                 }
                 Some(Ok(found)) => {
                     let mut indexes = Vec::new();
-                    for place in found {
+                    for (row, place) in found {
+                        if let Some(shared) = place.shared {
+                            outside.push(Outside {
+                                row,
+                                shared,
+                                place: place.clone(),
+                                path: text,
+                            });
+                        }
                         let known = places.iter().position(|known| {
                             known.steps == place.steps
                                 && known.attribute == place.attribute
                                 && known.row == place.row
                         });
                         indexes.push(known.unwrap_or(places.len()));
-                        match known.map(|index| &mut places[index]) {
-                            // Two kinds of row can share more or less of the
-                            // way to one place. A column remembers one value, so
-                            // it is held for the longer time: that can report a
-                            // repeat, but never give a row another's value.
-                            Some(known) => known.shared = known.shared.min(place.shared),
-                            None => places.push(place),
+                        if known.is_none() {
+                            places.push(place);
                         }
                     }
                     leads_to.push((text.clone(), indexes));
                 }
             }
         }
+        if let Some((from, other)) = reaches_another_kind(&outside, rows) {
+            let (row, other) = (rows[from.row].path.clone(), rows[other].path.clone());
+            let reason = PathProblem::ForOtherRows { row, other };
+            self.bad_path(at, "path", from.path, reason);
+            is_complete = false;
+        }
         is_complete.then_some((places, leads_to))
     }
+}
+
+/// Where a path leads out of one kind of row.
+struct Outside<'p> {
+    /// Which of the table's `rows`.
+    row: usize,
+    shared: usize,
+    place: Place,
+    path: &'p str,
+}
+
+/// A column remembers one value from outside the row, and gives it to every row in
+/// the shared element. So all kinds of row that can be in there must look for it at
+/// the same place, seen from that element. Otherwise a row could get a value that
+/// its own path does not lead to. Returns a place for which that is so, and the
+/// other kind of row.
+fn reaches_another_kind<'o, 'p>(
+    outside: &'o [Outside<'p>],
+    rows: &[Rows],
+) -> Option<(&'o Outside<'p>, usize)> {
+    outside.iter().find_map(|from| {
+        let steps = &from.place.steps;
+        let looks_there_too = |other: &Outside| {
+            other.shared == from.shared
+                && other.place.steps[other.shared..] == steps[from.shared..]
+                && other.place.attribute == from.place.attribute
+        };
+        let other = (0..rows.len()).find(|&row| {
+            meet(&steps[..from.shared], &rows[row].steps).around
+                && !outside.iter().any(|o| o.row == row && looks_there_too(o))
+        });
+        other.map(|other| (from, other))
+    })
 }
 
 /// `Read::places` and `Read::paths`.
@@ -1279,10 +1323,42 @@ tables:
         let places = read_places("[/r/buy, /r/sell]", "../@date");
         assert_eq!(places.len(), 1);
         assert_eq!(places[0].shared, Some(1));
-        // Held for the longer of the two times.
-        let places = read_places("[/r/h/a, /r/b]", "/r/h/@x");
-        assert_eq!(places.len(), 1);
-        assert_eq!(places[0].shared, Some(1));
+    }
+
+    /// The rows in one element share its value, so it has to be the right one for
+    /// all of them.
+    #[rstest]
+    #[case("[/r/a, /r/b]", "../@x", None)]
+    #[case("[/r/g/a, /r/b]", "/r/@x", None)]
+    #[case("[/r/g/a, /r/b]", "/r/h/x", None)]
+    #[case("[/r/g/a, /r/h/b]", "../@x", None)]
+    #[case("[/r/g/a, '/r/*/b']", "../@x", None)]
+    #[case("[/r/g/a, /r/b]", "../@x", Some(("/r/b", "/r/g/a")))]
+    #[case("[/r/b, /r/g/a]", "../@x", Some(("/r/b", "/r/g/a")))]
+    #[case("[/r/g/a, /r/b]", "/r/g/@x", Some(("/r/b", "/r/g/a")))]
+    #[case("[/r/g/a, /r/b]", "[/r/g/x, ../x/@y]", Some(("/r/b", "/r/g/a")))]
+    #[case("[/r/g/a, '/r/*/c/b']", "../@x", Some(("/r/g/a", "/r/*/c/b")))]
+    #[case("[/r/a/b/b, '/r/*/c/c']", "['@j', ../../b/@j]", Some(("/r/*/c/c", "/r/a/b/b")))]
+    fn a_value_from_outside_is_for_all_rows_there(
+        #[case] rows: &str,
+        #[case] path: &str,
+        #[case] expected: Option<(&str, &str)>,
+    ) {
+        let yaml = file(rows, &format!("v: {{path: {path}}}"));
+        let found = match Mapping::from_yaml(&yaml) {
+            Ok(_) => vec![],
+            Err(_) => problems(&yaml),
+        };
+        let expected = expected.map(|(row, other)| {
+            format!(
+                "what it finds for a row at '{row}' would also be given to the rows near it at \
+                 '{other}', which look elsewhere; use one table for each kind of row"
+            )
+        });
+        assert_eq!(found.len(), usize::from(expected.is_some()), "{found:?}");
+        if let Some(expected) = expected {
+            assert!(found[0].ends_with(&expected), "{found:?}");
+        }
     }
 
     #[rstest]

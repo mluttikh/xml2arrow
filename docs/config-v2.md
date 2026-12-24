@@ -200,6 +200,10 @@ Not allowed, each an error when the file loads:
   If `rows` has a `**` at that point, as in `/r/**/item`, an attribute such as
   `/r/head/@date` is fine as long as it can't be in an `item`. A text such as
   `/r/title` is not: `title` could contain an `item`.
+- With several `rows` paths: a value that rows of one kind find, but that would also
+  reach nearby rows of another kind, whose path leads elsewhere. With
+  `rows: [/r/group/a, /r/b]`, `../@id` is the `group`'s for one and the `r`'s for the
+  other. Use one table for each kind of row.
 - A list column, or `on_repeat: last`. Earlier rows would have seen a
   different value than later ones.
 
