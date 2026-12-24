@@ -586,7 +586,7 @@ impl fmt::Display for Error {
                 stop_paths_configured,
             } => {
                 let hint = if *stop_paths_configured {
-                    "check the xml_path spellings — and note that parser_options.stop_at_paths (options.stop_after in version 2) ends the parse early, so fields below a stop path never match"
+                    "check the xml_path spellings — and note that parser_options.stop_at_paths ends the parse early, so fields below a stop path never match"
                 } else {
                     "check the xml_path spellings"
                 };
@@ -615,13 +615,13 @@ impl fmt::Display for Error {
             } => {
                 write!(
                     f,
-                    "Value for field '{field}' at path {path} exceeded the configured maximum of {limit} bytes; raise parser_options.max_value_bytes (or set it to null) if values this large are expected; in version 2 it is options.max_value_bytes"
+                    "Value for field '{field}' at path {path} exceeded the configured maximum of {limit} bytes; raise parser_options.max_value_bytes (or set it to null) if values this large are expected"
                 )?;
                 write_location(f, location)
             }
             Error::TruncatedInput { open_elements } => write!(
                 f,
-                "Truncated document: input ended with {open_elements} element(s) still open; the rows parsed so far are incomplete and were discarded (set parser_options.allow_truncated_input to accept them, or options.truncated in version 2)"
+                "Truncated document: input ended with {open_elements} element(s) still open; the rows parsed so far are incomplete and were discarded (set parser_options.allow_truncated_input to accept them)"
             ),
             Error::ColumnTooLarge { table, field } => write!(
                 f,
