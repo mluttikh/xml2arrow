@@ -13,6 +13,7 @@
     },
     "options": {"$ref": "#/definitions/options"},
     "defaults": {"$ref": "#/definitions/defaults"},
+    "metadata": {"description": "Your own data, such as an owner or a version. xml2arrow does not look at it."},
     "tables": {
       "description": "The tables by name, in the order of the output.",
       "type": "object",
