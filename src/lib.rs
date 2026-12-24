@@ -10,12 +10,17 @@
 //!   [`Parser::parse`] (any `BufRead`), [`Parser::parse_slice`] (zero-copy
 //!   over bytes), or [`Parser::parse_batches`] to stream batches instead of
 //!   collecting them.
+//! - [`Parser::from_yaml_file`] and [`Parser::from_yaml_str`] load a config
+//!   written in YAML without a [`Config`] in between. They also read the preview of
+//!   version 2 of the format, described in
+//!   [`docs/config-v2.md`](https://github.com/mluttikh/xml2arrow/blob/main/docs/config-v2.md).
 //! - [`Parser::session`] reads many documents into one set of tables, which for
 //!   small documents is several times faster than parsing each on its own.
 //! - The [`config`] module documents the mapping from XML paths to tables and
 //!   fields.
 //! - [`Config::lint`] and [`Parser::warnings`] report configurations that are
 //!   valid but commonly surprising. The library never prints; hosts log them.
+//! - [`tools`] helps to write a version 2 config, and to move to it from version 1.
 //! - [`Error`] is the failure surface. Value-level errors carry the row and
 //!   byte offset where the problem was found.
 
@@ -34,11 +39,19 @@ pub use errors::{Error, Result};
 pub mod lint;
 pub use lint::Lint;
 
+mod check;
 mod columns;
+mod describe;
+mod diff;
 mod engine;
 mod lower_v1;
+mod lower_v2;
+mod mapping;
+mod migrate;
 mod plan;
 mod session;
+mod times;
+pub mod tools;
 pub use session::{Session, SessionOptions};
 mod xml_parser;
 // The two free functions are deprecated (see their notes); re-exporting them

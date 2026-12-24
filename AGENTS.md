@@ -63,7 +63,7 @@ Inside `process_xml_events`, `process_xml_events_slice`, `handle_event`, and
 - **NEVER** look anything up by string, other than an element or attribute name
   among the children of the current node; use `NodeId` and column indexing.
 - **NEVER** decide per event what a config already settles; decide it in
-  `lower_v1.rs` and put the answer on the node.
+  `lower_v1.rs` or `lower_v2.rs` and put the answer on the node.
 - Reuse buffers (`Column::value`, `Column::held_whitespace`).
 - Keep `handle_event` small: rare arms and error construction go into
   `#[inline(never)]` / `#[cold]` helpers (see `handle_general_ref`,
@@ -118,7 +118,7 @@ Inside `process_xml_events`, `process_xml_events_slice`, `handle_event`, and
 Treat `src/lib.rs` re-exports as the public API; avoid breaking changes:
 `parse_xml`, `parse_xml_slice`, `Parser`, `Session`, `SessionOptions`, `Config`, `ConfigBuilder`,
 `TableConfig`, `TableConfigBuilder`, `FieldConfig`, `FieldConfigBuilder`,
-`ParserOptions`, `DType`, `Lint`, `Error`, `Result`, and the
+`ParserOptions`, `DType`, `Lint`, `Error`, `Result`, the module `tools`, and the
 `config_from_yaml!` macro.
 
 `Config`, `TableConfig`, `FieldConfig`, `ParserOptions` and `DType` are
@@ -146,6 +146,9 @@ later config format can spell them with another key. Read them through
   every bug fix adds an end-to-end repro there** in addition to unit tests.
 - Config validation tests live in `src/config.rs`; error-mapping tests in
   `src/errors.rs`.
+- `tests/config_v2.rs` covers loading version 2 configs, and runs the examples in
+  `docs/config-v2.md`, which is the reference for users: a change to the format
+  changes it too.
 - `tests/random_corpus.rs` holds 2,000 generated configs to recorded outcomes,
   error text included. A change there is a change in behavior: re-record it
   (see its module docs) only if that is the intent. It also holds sessions to
@@ -197,9 +200,36 @@ cargo bench --bench parse_benchmark -- --baseline before 'parse_(tiny|small|wide
   never changes behavior, and each one is a claim about the engine: pair it
   with a test in `tests/integration_tests.rs` that holds the claim against a
   real parse.
+- `src/migrate.rs` — a version 1 config, as a version 2 file. Its tests convert
+  every config of the random corpus and compare the output, so a change to the
+  rules of either version shows there.
+- `src/tools.rs` — the public side of `migrate`, `describe`, `check` and `diff`. Its
+  results are opaque and give text, so what is behind them can change.
+- `src/describe.rs` — what elements, attributes and values a document has.
+- `src/check.rs` — which paths of a version 2 config find nothing in a document,
+  and what was probably meant.
+- `src/diff.rs` — how the output of two configs differs on one document.
 - `src/plan.rs` — the compiled form of a config: path tree, tables, columns.
 - `src/lower_v1.rs` — the version 1 config rules, as a plan. **The only module
   that knows them.**
+- `src/mapping.rs`, `src/mapping/` — version 2 of the config format: reads a file
+  and checks it. **All version 2 validation lives here**, in `check.rs`.
+- `schema/config-v2-preview.json` — the JSON Schema for editors, written by hand. A
+  new key, type or word goes in there too: `src/mapping/schema.rs` compares it with
+  the loader, on every config that other tests load.
+- `src/lower_v2.rs` — a checked version 2 file, as a plan.
+  `src/lower_v2/paths.rs` makes one state machine of all its paths, so that an
+  element is one lookup with wildcards too. `src/lower_v2/oracle.rs` holds the
+  engine against a second, simple implementation of the rules on random configs; after a change to them, run it with a few dozen values of
+  `ORACLE_SEED`.
+- `src/engine/extras.rs`, `src/engine/cell.rs` — what only some version 2 configs
+  need from the engine: rows inside each other, more than one value for a column,
+  conditions on attributes, namespaces. A plan asks for them with `Plan::extras`.
+  The event loop is compiled a second time with them (`EXTRAS`), so that all other
+  configs, of either version, do not pay for them. Performance critical.
+- `src/engine/namespaces.rs` — which prefix stands for which namespace of the
+  config at this point in the document. Not asked for if no path names one.
+- `src/times.rs` — text to dates and times, strictly as XML Schema writes them.
 - `src/engine.rs` — follows a plan through a document; rows, index columns,
   batches. Performance critical.
 - `src/columns.rs` — value buffers, conversion, Arrow builders. Performance critical.

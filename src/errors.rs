@@ -242,6 +242,34 @@ pub enum Error {
         /// The specific problem found.
         reason: ConfigIssue,
     },
+    /// A version 2 configuration cannot be used. It is checked as a whole, so
+    /// this holds everything that is wrong with it, in the order of the file.
+    /// See [`Parser::from_yaml_str`](crate::Parser::from_yaml_str). The
+    /// [`tools`](crate::tools) also use it for a configuration they cannot handle.
+    ConfigProblems {
+        /// At least one.
+        problems: Vec<ConfigProblem>,
+    },
+}
+
+/// One thing that is wrong with a version 2 configuration, for people to read:
+/// `Display` names the table, column and key, and usually what to write instead.
+///
+/// Opaque while version 2 is a preview, so that what can be wrong may still
+/// change.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConfigProblem(String);
+
+impl ConfigProblem {
+    pub(crate) fn new(problem: impl fmt::Display) -> Self {
+        Self(problem.to_string())
+    }
+}
+
+impl fmt::Display for ConfigProblem {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
 }
 
 /// Document coordinates locating a value-level failure.
@@ -347,6 +375,23 @@ pub enum ParseKind {
     /// values that never appeared in the document. The already-captured
     /// value travels in `ParseError::value`.
     DuplicateValue,
+    // The ones below belong to version 2 of the config format, which cannot be
+    // used yet. They become visible together with it.
+    /// A column that reads plain text met an element in it, whose name travels
+    /// in `ParseError::value`.
+    #[doc(hidden)]
+    MarkupInText,
+    /// A value from outside the row came after a row that needed it.
+    #[doc(hidden)]
+    LateValue,
+    /// A text is not a date or time of the column's type.
+    #[doc(hidden)]
+    InvalidTime {
+        /// The type as the config writes it, for example `timestamp(ms)`.
+        type_name: String,
+        /// What is wrong with the text.
+        reason: String,
+    },
 }
 
 /// Which transform was attempted on a type that doesn't support it.
@@ -442,8 +487,9 @@ pub enum ConfigIssue {
         /// How many output tables the config actually has.
         output_tables: usize,
     },
-    /// The config declares a `version` of the configuration format that this
-    /// release does not read.
+    /// The config declares a `version` of the configuration format that a
+    /// [`Config`](crate::Config) cannot hold. Version 2 is read by
+    /// [`Parser::from_yaml_str`](crate::Parser::from_yaml_str).
     UnsupportedConfigVersion {
         /// The version the config declares.
         version: u32,
@@ -508,6 +554,18 @@ impl fmt::Display for Error {
                         } else {
                             "element"
                         }
+                    ),
+                    ParseKind::MarkupInText => write!(
+                        f,
+                        "Element <{value}> inside column '{field}' at {path}, which reads plain text; set 'text: all' to include its text, or 'text: own' to leave it out"
+                    ),
+                    ParseKind::InvalidTime { type_name, reason } => write!(
+                        f,
+                        "Failed to parse value '{value}' as {type_name} for column '{field}' at {path}: {reason}"
+                    ),
+                    ParseKind::LateValue => write!(
+                        f,
+                        "Value for column '{field}' at {path} comes after a row that needed it; put it in a table of its own and join"
                     ),
                 }?;
                 write_location(f, location)
@@ -588,6 +646,15 @@ impl fmt::Display for Error {
                 ),
             },
             Error::InvalidConfig { reason } => fmt::Display::fmt(reason, f),
+            Error::ConfigProblems { problems } => match &problems[..] {
+                [problem] => write!(f, "{problem}"),
+                _ => {
+                    write!(f, "The config has {} problems:", problems.len())?;
+                    problems
+                        .iter()
+                        .try_for_each(|problem| write!(f, "\n- {problem}"))
+                }
+            },
         }
     }
 }
@@ -595,9 +662,12 @@ impl fmt::Display for Error {
 impl fmt::Display for ConfigIssue {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            ConfigIssue::UnsupportedConfigVersion { version: 2 } => f.write_str(
+                "This config is written in version 2 of the configuration format, which a Config cannot hold; load it with Parser::from_yaml_file or Parser::from_yaml_str",
+            ),
             ConfigIssue::UnsupportedConfigVersion { version } => write!(
                 f,
-                "This config declares configuration version {version}, but this release of xml2arrow reads only version 1; it needs a newer release"
+                "This config declares configuration version {version}, but this release of xml2arrow reads only versions 1 and 2-preview; it needs a newer release"
             ),
             ConfigIssue::EmptyTableName => f.write_str("Table name must not be empty"),
             ConfigIssue::DuplicateTableName { name } => write!(f, "Duplicate table name '{name}'"),
@@ -783,6 +853,7 @@ impl From<Error> for PyErr {
                 UnsupportedConversionError::new_err(e.to_string())
             }
             e @ Error::InvalidConfig { .. } => InvalidConfigError::new_err(e.to_string()),
+            e @ Error::ConfigProblems { .. } => InvalidConfigError::new_err(e.to_string()),
         }
     }
 }
@@ -833,7 +904,8 @@ mod tests {
             | Error::RowIndexOverflow { .. }
             | Error::TruncatedInput { .. }
             | Error::UnsupportedConversion { .. }
-            | Error::InvalidConfig { .. } => {}
+            | Error::InvalidConfig { .. }
+            | Error::ConfigProblems { .. } => {}
         }
     }
 
@@ -928,6 +1000,30 @@ mod tests {
                 kind: ParseKind::DuplicateValue,
                 location: Box::default(),
             },
+            Error::ParseError {
+                field: Arc::from("f"),
+                path: Arc::from("/p"),
+                value: "b".into(),
+                kind: ParseKind::MarkupInText,
+                location: Box::default(),
+            },
+            Error::ParseError {
+                field: Arc::from("f"),
+                path: Arc::from("/p"),
+                value: String::new(),
+                kind: ParseKind::LateValue,
+                location: Box::default(),
+            },
+            Error::ParseError {
+                field: Arc::from("f"),
+                path: Arc::from("/p"),
+                value: String::new(),
+                kind: ParseKind::InvalidTime {
+                    type_name: "timestamp(ms)".into(),
+                    reason: "it has no time zone".into(),
+                },
+                location: Box::default(),
+            },
             Error::MissingRequiredField {
                 field: Arc::from("f"),
                 path: Arc::from("/p"),
@@ -988,6 +1084,9 @@ mod tests {
             },
             Error::InvalidConfig {
                 reason: ConfigIssue::EmptyTableName,
+            },
+            Error::ConfigProblems {
+                problems: vec![ConfigProblem::new("one"), ConfigProblem::new("two")],
             },
         ]
     }

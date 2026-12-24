@@ -4,9 +4,11 @@
 //! document. This module reads the XML events, through quick-xml, and tells the
 //! engine what they mean: an element opened, some text, an element closed. What
 //! to do with them is up to the engine.
+use std::borrow::Cow;
 use std::io::BufRead;
 use std::iter::FusedIterator;
 use std::marker::PhantomData;
+use std::path::Path;
 use std::sync::Arc;
 
 use arrow::array::{RecordBatch, RecordBatchReader};
@@ -16,17 +18,21 @@ use quick_xml::Reader;
 use quick_xml::XmlVersion;
 use quick_xml::encoding::Decoder;
 use quick_xml::escape;
+use quick_xml::events::attributes::Attribute;
 use quick_xml::events::{BytesRef, BytesStart, Event};
+use quick_xml::name::PrefixDeclaration;
 
 use crate::Config;
+use crate::config::is_version_1;
 use crate::engine::Engine;
 use crate::errors::ConfigIssue;
 use crate::errors::Error;
 use crate::errors::Result;
 use crate::lint::Lint;
 use crate::lower_v1;
-use crate::plan::NodeId;
 use crate::plan::Plan;
+use crate::plan::{Choice, NodeId};
+use crate::{lower_v2, mapping::Mapping};
 
 /// A reusable, pre-compiled parser for a single [`Config`].
 ///
@@ -72,7 +78,8 @@ pub struct Parser {
 /// every parse the parser serves.
 struct Compiled {
     /// Kept for [`Parser::warnings`], which is about the config as written.
-    config: Config,
+    /// Version 2 has no lints.
+    config: Option<Config>,
     plan: Arc<Plan>,
 }
 
@@ -97,8 +104,81 @@ impl Parser {
         config.validate()?;
         Ok(Self {
             inner: Arc::new(Compiled {
-                config: config.clone(),
+                config: Some(config.clone()),
                 plan: Arc::new(lower_v1::lower(config)),
+            }),
+        })
+    }
+
+    /// A parser for a version 2 file. Not public until that format is complete.
+    /// Loads a configuration file and compiles it into a reusable parser.
+    ///
+    /// The counterpart of [`Parser::from_yaml_str`] for a file; see there.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Io`] if the file cannot be read, and the errors of
+    /// [`Parser::from_yaml_str`].
+    pub fn from_yaml_file(path: impl AsRef<Path>) -> Result<Self> {
+        Self::from_yaml_bytes(&std::fs::read(path)?)
+    }
+
+    /// Compiles a configuration written in YAML into a reusable parser.
+    ///
+    /// Reads both versions of the configuration format; the `version` key in the
+    /// YAML says which one it is. For version 1 this is
+    /// [`Config::from_yaml_str`] followed by [`Parser::new`]. Version 2 has no
+    /// `Config`, so this and [`Parser::from_yaml_file`] are the only ways to load
+    /// it. The parser it gives works the same in every other respect.
+    ///
+    /// **Version 2 is a preview.** Its files say `version: 2-preview`, and a later
+    /// release may change what they mean. Such a release will refuse
+    /// `2-preview` files rather than read them differently. The format is
+    /// described in
+    /// [`docs/config-v2.md`](https://github.com/mluttikh/xml2arrow/blob/main/docs/config-v2.md).
+    ///
+    /// ```rust
+    /// use xml2arrow::Parser;
+    ///
+    /// let parser = Parser::from_yaml_str(r#"
+    /// version: 2-preview
+    /// tables:
+    ///   items:
+    ///     rows: /data/item
+    ///     columns:
+    ///       id:    "@id"
+    ///       value: {path: value, type: int32}
+    /// "#)?;
+    /// let tables = parser.parse_slice(br#"<data><item id="a"><value>1</value></item></data>"#)?;
+    /// assert_eq!(tables["items"].num_rows(), 1);
+    /// # Ok::<(), xml2arrow::Error>(())
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// *   [`Error::Yaml`]: the string is not valid YAML, or has a value of the
+    ///     wrong kind, such as a list instead of a map.
+    /// *   [`Error::ConfigProblems`]: everything that is wrong with a version 2
+    ///     configuration.
+    /// *   [`Error::InvalidConfig`] or [`Error::UnsupportedConversion`]: the first
+    ///     thing that is wrong with a version 1 configuration.
+    pub fn from_yaml_str(yaml: &str) -> Result<Self> {
+        Self::from_yaml_bytes(yaml.as_bytes())
+    }
+
+    fn from_yaml_bytes(yaml: &[u8]) -> Result<Self> {
+        if is_version_1(yaml) {
+            Self::new(&Config::from_yaml_bytes(yaml)?)
+        } else {
+            Ok(Self::from_mapping(&Mapping::from_yaml(yaml)?)?)
+        }
+    }
+
+    pub(crate) fn from_mapping(mapping: &Mapping) -> std::result::Result<Self, lower_v2::Refused> {
+        Ok(Self {
+            inner: Arc::new(Compiled {
+                config: None,
+                plan: Arc::new(lower_v2::lower(mapping)?),
             }),
         })
     }
@@ -110,7 +190,8 @@ impl Parser {
     ///
     /// Hosts are expected to log these; the library never prints. Lints are
     /// advisory in every release they appear in and never change parsing
-    /// behavior.
+    /// behavior. A version 2 configuration has none: what would be one there is
+    /// an error.
     ///
     /// Computed on demand rather than cached in [`Parser::new`]: `Parser::new`'s
     /// fixed cost dominates parses of small documents, and callers typically
@@ -133,7 +214,8 @@ impl Parser {
     /// ```
     #[must_use]
     pub fn warnings(&self) -> Vec<Lint> {
-        self.inner.config.lint()
+        let config = self.inner.config.as_ref();
+        config.map_or_else(Vec::new, Config::lint)
     }
 
     /// Returns the output schema of `table` without parsing any document.
@@ -425,7 +507,7 @@ impl Parser {
     /// `SingleTableRequired` config error.
     fn single_output_table_schema(&self) -> Result<SchemaRef> {
         let tables = self.inner.plan.tables.iter();
-        let mut output_tables = tables.filter(|table| !table.is_structural());
+        let mut output_tables = tables.filter(|table| !table.is_structural);
         let first = output_tables.next();
         match (first, output_tables.next()) {
             (Some(table), None) => Ok(table.schema.clone()),
@@ -465,10 +547,13 @@ impl Parser {
     pub(crate) fn read(&self, xml: impl BufRead, engine: &mut Engine) -> Result<()> {
         let mut reader = Reader::from_reader(xml);
         self.configure_reader(&mut reader);
-        if self.inner.plan.options.reads_attributes {
-            process_xml_events::<_, true>(&mut reader, engine)
+        let plan = &self.inner.plan;
+        if plan.extras.is_some() {
+            process_xml_events::<_, true, true>(&mut reader, engine)
+        } else if plan.options.reads_attributes {
+            process_xml_events::<_, true, false>(&mut reader, engine)
         } else {
-            process_xml_events::<_, false>(&mut reader, engine)
+            process_xml_events::<_, false, false>(&mut reader, engine)
         }
         .map_err(|e| e.with_position(reader.buffer_position()))
     }
@@ -477,10 +562,13 @@ impl Parser {
     pub(crate) fn read_slice(&self, xml: &[u8], engine: &mut Engine) -> Result<()> {
         let mut reader = Reader::from_reader(xml);
         self.configure_reader(&mut reader);
-        if self.inner.plan.options.reads_attributes {
-            process_xml_events_slice::<true>(&mut reader, engine)
+        let plan = &self.inner.plan;
+        if plan.extras.is_some() {
+            process_xml_events_slice::<true, true>(&mut reader, engine)
+        } else if plan.options.reads_attributes {
+            process_xml_events_slice::<true, false>(&mut reader, engine)
         } else {
-            process_xml_events_slice::<false>(&mut reader, engine)
+            process_xml_events_slice::<false, false>(&mut reader, engine)
         }
         .map_err(|e| e.with_position(reader.buffer_position()))
     }
@@ -489,7 +577,7 @@ impl Parser {
     /// output, so for them it is `None` too.
     pub(crate) fn output_table(&self, name: &str) -> Option<usize> {
         let mut tables = self.inner.plan.tables.iter();
-        tables.position(|table| &*table.name == name && !table.is_structural())
+        tables.position(|table| &*table.name == name && !table.is_structural)
     }
 }
 
@@ -617,29 +705,32 @@ enum LoopAction {
 
 /// Passes one XML event on to the engine.
 ///
+/// `EXTRAS` says whether the plan has any. Being a constant, it leaves nothing
+/// behind in the code for the many configs without.
+///
 /// `inline(always)`, because this runs for every event and exists to be written
 /// once, not to be called: when the inliner declined it, everything took about
 /// 6% more instructions. Its size is kept down for the same reason, with
 /// anything rare in a function of its own. CI checks that it has no symbol,
 /// which means it was inlined.
 #[inline(always)]
-fn handle_event<const READ_ATTRIBUTES: bool>(
+fn handle_event<const READ_ATTRIBUTES: bool, const EXTRAS: bool>(
     event: Event<'_>,
     decoder: Decoder,
     engine: &mut Engine,
 ) -> Result<LoopAction> {
     match event {
-        Event::Start(e) => open_element::<READ_ATTRIBUTES>(&e, decoder, engine)?,
+        Event::Start(e) => open_element::<READ_ATTRIBUTES, EXTRAS>(&e, decoder, engine)?,
         Event::Empty(e) => {
-            open_element::<READ_ATTRIBUTES>(&e, decoder, engine)?;
-            return close_element(engine);
+            open_element::<READ_ATTRIBUTES, EXTRAS>(&e, decoder, engine)?;
+            return close_element::<EXTRAS>(engine);
         }
-        Event::End(_) => return close_element(engine),
-        Event::Text(e) => engine.text(&e, true),
-        Event::CData(e) => engine.text(&e, false),
+        Event::End(_) => return close_element::<EXTRAS>(engine),
+        Event::Text(e) => engine.text::<EXTRAS>(&e, true)?,
+        Event::CData(e) => engine.text::<EXTRAS>(&e, false)?,
         Event::GeneralRef(e) => {
-            if engine.is_known() {
-                handle_general_ref(e, engine)?;
+            if engine.is_known::<EXTRAS>() {
+                handle_general_ref::<EXTRAS>(e, engine)?;
             }
         }
         Event::Eof => {
@@ -651,6 +742,7 @@ fn handle_event<const READ_ATTRIBUTES: bool>(
             if open_elements > 0 && !engine.options().allow_truncated_input {
                 return Err(Error::TruncatedInput { open_elements });
             }
+            engine.finish_document::<EXTRAS>(open_elements == 0)?;
             return Ok(LoopAction::Break);
         }
         _ => (),
@@ -658,28 +750,41 @@ fn handle_event<const READ_ATTRIBUTES: bool>(
     Ok(LoopAction::Continue)
 }
 
+/// Not inlined, so that `BatchStream::next` stays small.
+#[inline(never)]
+fn step_with_extras(event: Event<'_>, decoder: Decoder, engine: &mut Engine) -> Result<LoopAction> {
+    handle_event::<true, true>(event, decoder, engine)
+}
+
 #[inline(always)]
-fn open_element<const READ_ATTRIBUTES: bool>(
+fn open_element<const READ_ATTRIBUTES: bool, const EXTRAS: bool>(
     e: &BytesStart<'_>,
     decoder: Decoder,
     engine: &mut Engine,
 ) -> Result<()> {
     // The full name needs no search for a colon, which is why it is the faster
     // of the two for documents without prefixes.
-    let has_attributes = if engine.options().strip_namespaces {
-        engine.open(e.local_name().into_inner())?
+    let name = if engine.options().strip_namespaces {
+        e.local_name().into_inner()
     } else {
-        engine.open(e.name().into_inner())?
+        e.name().into_inner()
     };
-    if READ_ATTRIBUTES && has_attributes {
-        parse_attributes(e, decoder, engine)?;
+    if EXTRAS && engine.needs_namespaces() {
+        declare_namespaces(e, decoder, engine)?;
+    }
+    let mut to = engine.find(name);
+    if EXTRAS && to.as_choice().is_some() {
+        to = choose(e, decoder, engine, to)?;
+    }
+    if engine.open::<EXTRAS>(to, name)? && READ_ATTRIBUTES {
+        parse_attributes::<EXTRAS>(e, decoder, engine)?;
     }
     Ok(())
 }
 
 #[inline(always)]
-fn close_element(engine: &mut Engine) -> Result<LoopAction> {
-    Ok(if engine.close()? {
+fn close_element<const EXTRAS: bool>(engine: &mut Engine) -> Result<LoopAction> {
+    Ok(if engine.close::<EXTRAS>()? {
         LoopAction::Break
     } else {
         LoopAction::Continue
@@ -692,20 +797,23 @@ fn close_element(engine: &mut Engine) -> Result<LoopAction> {
 /// Anything else would need a DTD. Dropping it would corrupt the value, so it is
 /// an error, but only if a column takes the text here.
 #[inline(never)]
-fn handle_general_ref(e: BytesRef<'_>, engine: &mut Engine) -> Result<()> {
-    if let Some(ch) = e.resolve_char_ref().map_err(Error::from_reader)? {
-        engine.text(ch.encode_utf8(&mut [0u8; 4]).as_bytes(), false);
+fn handle_general_ref<const EXTRAS: bool>(e: BytesRef<'_>, engine: &mut Engine) -> Result<()> {
+    if !engine.options().checks_all_references && engine.reader::<EXTRAS>().is_none() {
         return Ok(());
+    }
+    if let Some(ch) = e.resolve_char_ref().map_err(Error::from_reader)? {
+        let mut buffer = [0u8; 4];
+        let text = ch.encode_utf8(&mut buffer);
+        return engine.text::<EXTRAS>(text.as_bytes(), false);
     }
     // The predefined names are ASCII, so invalid UTF-8 is simply not one.
     let resolved = std::str::from_utf8(&e)
         .ok()
         .and_then(escape::resolve_predefined_entity);
     match resolved {
-        Some(text) => engine.text(text.as_bytes(), false),
-        None => engine.unresolved_reference(&e)?,
+        Some(resolved) => engine.text::<EXTRAS>(resolved.as_bytes(), false),
+        None => engine.unresolved_reference::<EXTRAS>(&e),
     }
-    Ok(())
 }
 
 /// A second value for an attribute's path within one row. As for elements, that
@@ -716,26 +824,32 @@ fn handle_general_ref(e: BytesRef<'_>, engine: &mut Engine) -> Result<()> {
 /// gets the values joined, as the option documents.
 #[cold]
 #[inline(never)]
-fn repeated_attribute(
+fn repeated_attribute<const EXTRAS: bool>(
     e: &BytesStart<'_>,
     position: usize,
     engine: &mut Engine,
-    (id, value, column): (NodeId, &[u8], usize),
+    (id, column): (NodeId, usize),
+    decoder: Decoder,
 ) -> Result<()> {
     let mut attributes = e.attributes();
-    let mut keys = attributes.with_checks(false).flatten().map(|a| a.key);
-    let key = keys.nth(position);
-    let mut attributes = e.attributes();
-    let earlier = attributes.with_checks(false).take(position);
-    if !earlier.flatten().any(|a| Some(a.key) == key) {
-        return Err(engine.duplicate_value(column));
+    let mut attributes = attributes.with_checks(false).flatten();
+    let mut earlier = Vec::new();
+    earlier.extend(attributes.by_ref().take(position).map(|a| a.key));
+    match attributes.next() {
+        Some(attribute) if earlier.contains(&attribute.key) => {
+            let value = normalize(&attribute, &attribute.value, decoder)?;
+            engine.attribute_piece::<EXTRAS>(id, value.as_bytes(), true)
+        }
+        _ => Err(engine.duplicate_value(column)),
     }
-    engine.join_attribute_value(id, value);
-    Ok(())
 }
 
 #[inline(never)]
-fn parse_attributes(e: &BytesStart<'_>, decoder: Decoder, engine: &mut Engine) -> Result<()> {
+fn parse_attributes<const EXTRAS: bool>(
+    e: &BytesStart<'_>,
+    decoder: Decoder,
+    engine: &mut Engine,
+) -> Result<()> {
     let mut attributes = e.attributes();
     // quick-xml's check for duplicates allocates for every element.
     attributes.with_checks(engine.options().check_attributes);
@@ -747,7 +861,7 @@ fn parse_attributes(e: &BytesStart<'_>, decoder: Decoder, engine: &mut Engine) -
         } else {
             attribute.key.into_inner()
         };
-        let Some(id) = engine.attribute(name) else {
+        let Some(mut id) = engine.find_attribute(name) else {
             continue;
         };
         // `xmlns:id="..."` declares a prefix. It is not an attribute called `id`.
@@ -755,33 +869,168 @@ fn parse_attributes(e: &BytesStart<'_>, decoder: Decoder, engine: &mut Engine) -
         if name.len() != key.len() && key.starts_with(b"xmlns:") {
             continue;
         }
+        if EXTRAS && let Some(choice) = engine.choice(id) {
+            let prefix = attribute.key.prefix();
+            let namespace = prefix.and_then(|prefix| engine.namespace(prefix.as_ref()));
+            id = in_namespace(choice, namespace);
+            if id == NodeId::UNKNOWN {
+                continue;
+            }
+        }
         // Most values can be taken as they are. Only references and the three
         // characters that XML turns into spaces need the slow path
         // (https://www.w3.org/TR/xml/#AVNormalize). The spec has this rule for
         // attributes only; element text stays as written.
         let raw = attribute.value.as_ref();
-        let normalized;
-        let value = if raw
+        let is_plain = !raw
             .iter()
-            .any(|b| matches!(b, b'&' | b'\t' | b'\r' | b'\n'))
-        {
-            // `Implicit1_0` is normalization without the extras of XML 1.1.
-            normalized = attribute
-                .decoded_and_normalized_value(XmlVersion::Implicit1_0, decoder)
-                .map_err(Error::from_reader)?;
-            normalized.as_bytes()
+            .any(|b| matches!(b, b'&' | b'\t' | b'\r' | b'\n'));
+        let second = if is_plain {
+            engine.attribute::<EXTRAS>(id, raw)?
         } else {
-            raw
+            normalized_attribute::<EXTRAS>(&attribute, decoder, engine, id)?
         };
-        if let Some(column) = engine.attribute_value(id, value) {
-            repeated_attribute(e, position, engine, (id, value, column))?;
+        if let Some(column) = second {
+            repeated_attribute::<EXTRAS>(e, position, engine, (id, column), decoder)?;
         }
     }
     Ok(())
 }
 
+fn normalize<'r>(
+    attribute: &Attribute<'r>,
+    raw: &'r [u8],
+    decoder: Decoder,
+) -> Result<Cow<'r, str>> {
+    let part = Attribute {
+        key: attribute.key,
+        value: raw.into(),
+    };
+    // `Implicit1_0` is normalization without the extras of XML 1.1.
+    let value = part.decoded_and_normalized_value(XmlVersion::Implicit1_0, decoder);
+    value.map_err(Error::from_reader)
+}
+
+/// [`Engine::attribute`] for a value that is not simply what is written.
+fn normalized_attribute<const EXTRAS: bool>(
+    attribute: &Attribute<'_>,
+    decoder: Decoder,
+    engine: &mut Engine,
+    id: NodeId,
+) -> Result<Option<usize>> {
+    let raw = attribute.value.as_ref();
+    if !engine.options().trims_attributes || !raw.contains(&b'&') {
+        let value = normalize(attribute, raw, decoder)?;
+        return engine.attribute::<EXTRAS>(id, value.as_bytes());
+    }
+    // Once a reference is resolved, its whitespace looks like any other. So
+    // whitespace goes on its own, and the rest as if it were CDATA.
+    let second = engine.begin_attribute::<EXTRAS>(id)?;
+    if second.is_none() {
+        for part in raw.chunk_by(|a, b| a.is_ascii_whitespace() == b.is_ascii_whitespace()) {
+            let value = normalize(attribute, part, decoder)?;
+            engine.attribute_piece::<EXTRAS>(
+                id,
+                value.as_bytes(),
+                part[0].is_ascii_whitespace(),
+            )?;
+        }
+    }
+    Ok(second)
+}
+
+/// Passes on the `xmlns` attributes of an element.
+#[inline(never)]
+fn declare_namespaces(e: &BytesStart<'_>, decoder: Decoder, engine: &mut Engine) -> Result<()> {
+    // Without quick-xml's check for duplicates, which allocates. It runs where
+    // attributes are read.
+    for attribute in e.attributes().with_checks(false) {
+        let attribute = attribute.map_err(Error::from_attribute)?;
+        let prefix = match attribute.key.as_namespace_binding() {
+            None => continue,
+            Some(PrefixDeclaration::Default) => &[][..],
+            Some(PrefixDeclaration::Named(prefix)) => prefix,
+        };
+        let uri = attribute
+            .decoded_and_normalized_value(XmlVersion::Implicit1_0, decoder)
+            .map_err(Error::from_reader)?;
+        engine.declare_namespace(prefix, uri.as_bytes());
+    }
+    Ok(())
+}
+
+fn in_namespace(choice: &Choice, namespace: Option<usize>) -> NodeId {
+    let Choice::Namespace { values, other } = choice else {
+        unreachable!("an attribute only has a namespace");
+    };
+    let mut values = values.iter();
+    let found = values.find(|(known, _)| Some(*known) == namespace);
+    found.map_or(*other, |(_, to)| *to)
+}
+
+/// Finds where an element leads if that depends on more than its name: on its
+/// namespace, or on its attributes as with `p[@name='t']`.
+#[inline(never)]
+fn choose(e: &BytesStart<'_>, decoder: Decoder, engine: &Engine, mut to: NodeId) -> Result<NodeId> {
+    while let Some(choice) = engine.choice(to) {
+        to = match choice {
+            Choice::Namespace { .. } => {
+                let prefix = e.name().prefix();
+                let prefix = prefix.as_ref().map_or(&[][..], AsRef::as_ref);
+                in_namespace(choice, engine.namespace(prefix))
+            }
+            Choice::Attribute {
+                name,
+                namespace,
+                values,
+                other,
+            } => {
+                let value = condition_value(e, engine, name, *namespace)?;
+                let value = value
+                    .map(|a| a.decoded_and_normalized_value(XmlVersion::Implicit1_0, decoder))
+                    .transpose()
+                    .map_err(Error::from_reader)?;
+                let to = value.and_then(|value| values.get(value.as_bytes()));
+                to.unwrap_or(*other)
+            }
+        };
+    }
+    Ok(to)
+}
+
+/// The attribute that a condition is about. If the condition names no namespace,
+/// `id` goes before `x:id`, and otherwise the first one counts.
+fn condition_value<'e>(
+    e: &'e BytesStart<'_>,
+    engine: &Engine,
+    name: &[u8],
+    namespace: Option<usize>,
+) -> Result<Option<Attribute<'e>>> {
+    let strip_namespaces = engine.options().strip_namespaces;
+    let mut prefixed = None;
+    for attribute in e.attributes() {
+        let attribute = attribute.map_err(Error::from_attribute)?;
+        let key = attribute.key.into_inner();
+        if namespace.is_none() && key == name {
+            return Ok(Some(attribute));
+        }
+        // `xmlns:id="..."` declares a prefix. It is not an attribute called `id`.
+        if !strip_namespaces || key.starts_with(b"xmlns:") {
+            continue;
+        }
+        let (local, prefix) = attribute.key.decompose();
+        let (true, Some(prefix)) = (local.as_ref() == name, prefix) else {
+            continue;
+        };
+        if namespace.is_none() || engine.namespace(prefix.as_ref()) == namespace {
+            prefixed.get_or_insert(attribute);
+        }
+    }
+    Ok(prefixed)
+}
+
 /// The event loop for a `BufRead`, which copies each event into a buffer.
-fn process_xml_events<B: BufRead, const READ_ATTRIBUTES: bool>(
+fn process_xml_events<B: BufRead, const READ_ATTRIBUTES: bool, const EXTRAS: bool>(
     reader: &mut Reader<B>,
     engine: &mut Engine,
 ) -> Result<()> {
@@ -792,7 +1041,7 @@ fn process_xml_events<B: BufRead, const READ_ATTRIBUTES: bool>(
         let event = reader
             .read_event_into(&mut buf)
             .map_err(Error::from_reader)?;
-        if handle_event::<READ_ATTRIBUTES>(event, decoder, engine)? == LoopAction::Break {
+        if handle_event::<READ_ATTRIBUTES, EXTRAS>(event, decoder, engine)? == LoopAction::Break {
             return Ok(());
         }
         buf.clear();
@@ -800,14 +1049,14 @@ fn process_xml_events<B: BufRead, const READ_ATTRIBUTES: bool>(
 }
 
 /// The event loop for a slice, where events borrow from the input.
-fn process_xml_events_slice<const READ_ATTRIBUTES: bool>(
+fn process_xml_events_slice<const READ_ATTRIBUTES: bool, const EXTRAS: bool>(
     reader: &mut Reader<&[u8]>,
     engine: &mut Engine,
 ) -> Result<()> {
     let decoder = reader.decoder();
     loop {
         let event = reader.read_event().map_err(Error::from_reader)?;
-        if handle_event::<READ_ATTRIBUTES>(event, decoder, engine)? == LoopAction::Break {
+        if handle_event::<READ_ATTRIBUTES, EXTRAS>(event, decoder, engine)? == LoopAction::Break {
             return Ok(());
         }
     }
@@ -978,7 +1227,7 @@ impl EventSource for SliceSource<'_> {
 }
 
 /// Where the streaming loop is in its lifecycle.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum StreamState {
     /// Reading events; batches are emitted on threshold crossings.
     Running,
@@ -1043,14 +1292,15 @@ pub struct BatchStream<'p, S> {
 impl<'p, S: EventSource> BatchStream<'p, S> {
     fn new(parser: Parser, source: S, options: BatchOptions) -> Self {
         let decoder = source.decoder();
+        let engine = Engine::new(
+            Arc::clone(&parser.inner.plan),
+            options.max_rows_per_batch,
+            options.max_bytes_per_batch,
+        );
         Self {
             source,
             decoder,
-            engine: Engine::new(
-                Arc::clone(&parser.inner.plan),
-                options.max_rows_per_batch,
-                options.max_bytes_per_batch,
-            ),
+            engine,
             state: StreamState::Running,
             parser,
             _parser_lifetime: PhantomData,
@@ -1070,6 +1320,13 @@ impl<'p, S: EventSource> BatchStream<'p, S> {
         })
     }
 
+    fn flush_full_table(&mut self, table_idx: usize) -> Result<TableBatch> {
+        let item = self.flush_table(table_idx, true);
+        if item.is_err() {
+            self.state = StreamState::Done;
+        }
+        item
+    }
     /// Yields the next non-empty leftover table during the drain phase,
     /// advancing to `Done` when none remain.
     fn drain_next(&mut self) -> Option<Result<TableBatch>> {
@@ -1100,6 +1357,13 @@ impl<'p, S: EventSource> Iterator for BatchStream<'p, S> {
     type Item = Result<TableBatch>;
 
     fn next(&mut self) -> Option<Self::Item> {
+        // Under the version 2 rules one step can fill several tables. The rest
+        // of them go out before the next step.
+        if self.state != StreamState::Done
+            && let Some(table_idx) = self.engine.take_full_table()
+        {
+            return Some(self.flush_full_table(table_idx));
+        }
         loop {
             match self.state {
                 StreamState::Done => return None,
@@ -1117,10 +1381,13 @@ impl<'p, S: EventSource> Iterator for BatchStream<'p, S> {
                     // event buys a single public stream type per source.
                     // Keep the surrounding read/Break discipline in lockstep
                     // with `process_xml_events` / `process_xml_events_slice`.
-                    let handled = if self.parser.inner.plan.options.reads_attributes {
-                        handle_event::<true>(event, self.decoder, &mut self.engine)
+                    let plan = &self.parser.inner.plan;
+                    let handled = if plan.extras.is_some() {
+                        step_with_extras(event, self.decoder, &mut self.engine)
+                    } else if plan.options.reads_attributes {
+                        handle_event::<true, false>(event, self.decoder, &mut self.engine)
                     } else {
-                        handle_event::<false>(event, self.decoder, &mut self.engine)
+                        handle_event::<false, false>(event, self.decoder, &mut self.engine)
                     };
                     let action = match handled {
                         Ok(action) => action,
@@ -1139,13 +1406,7 @@ impl<'p, S: EventSource> Iterator for BatchStream<'p, S> {
                         self.state = StreamState::Draining { next_table: 0 };
                     }
                     if let Some(table_idx) = self.engine.take_full_table() {
-                        return match self.flush_table(table_idx, true) {
-                            Ok(item) => Some(Ok(item)),
-                            Err(e) => {
-                                self.state = StreamState::Done;
-                                Some(Err(e))
-                            }
-                        };
+                        return Some(self.flush_full_table(table_idx));
                     }
                 }
             }

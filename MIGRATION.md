@@ -348,3 +348,22 @@ that element gets the value. An element without rows used to pass its value on, 
 `xmlns:id="..."` declares the prefix `id`. A path ending in `/@id` used to read it
 as an attribute, and joined it to a real `id`. With `strip_namespaces: false`, a
 path can still name `@xmlns:id` in full.
+
+### Config files
+
+- `Parser::from_yaml_file` and `Parser::from_yaml_str` load a config without a
+  `Config` in between. They also read the preview of
+  [version 2 of the format](docs/config-v2.md).
+- The new module `tools` has `describe`, `check`, `migrate` and `diff`, for writing a
+  version 2 config and for converting one from version 1.
+- `schema/config-v2-preview.json` is a JSON Schema for version 2 configs, for
+  completion and checks in an editor.
+- A `Config` still is version 1 only. For a version 2 file its error now names these
+  functions.
+- A `Config` remembers what its file has under a `metadata` key of your own.
+  `Config::to_yaml_file` and `tools::migrate` write it again. It used to be lost.
+- `Error` has a new variant, `ConfigProblems`, only for version 2 files.
+- Three error messages also name the version 2 option in their advice:
+  `TruncatedInput`, `ValueTooLarge`, and `UnmatchedFields` if there is a stop path.
+- A config file with a byte order mark at the start loads. It used to fail if it had
+  more than one key at the top.
