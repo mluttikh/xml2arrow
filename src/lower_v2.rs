@@ -14,8 +14,8 @@ use crate::config::DType;
 use crate::errors::{ConfigProblem, Error};
 use crate::mapping::{self, Info, Mapping, Read, Scalar, Source, Step, Type, Whitespace};
 use crate::plan::{
-    CellRules, ColumnPlan, CounterPlan, DefaultValue, MappedPlan, MappedTable, Missing, NumberPlan,
-    Options, Plan, TablePlan, Take,
+    CellRules, Children, ColumnPlan, CounterPlan, DefaultValue, MappedPlan, MappedTable, Missing,
+    NumberPlan, Options, Plan, TablePlan, Take,
 };
 use paths::{DOCUMENT, Paths, Spot, TakeMark};
 
@@ -120,7 +120,9 @@ pub(crate) fn lower(mapping: &Mapping) -> Result<Plan, Refused> {
                     let scopes = lowering.places(table, index, columns.len(), read);
                     let plan = column_plan(&column.name, index, read);
                     let field = plan.field.as_ref().clone();
-                    rules.push(cell_rules(read, &plan, scopes, max_value_bytes));
+                    let mut cell = cell_rules(read, &plan, scopes, max_value_bytes);
+                    cell.is_simple = is_simple(table, read, &cell);
+                    rules.push(cell);
                     columns.push(plan);
                     (true, field)
                 }
@@ -161,7 +163,27 @@ pub(crate) fn lower(mapping: &Mapping) -> Result<Plan, Refused> {
         counters,
         written,
     } = lowering;
-    let compiled = paths.compile()?;
+    let mut compiled = paths.compile()?;
+    for (node, actions) in compiled.nodes.iter_mut().zip(&compiled.actions) {
+        if actions.plain.is_some() {
+            node.children = Children::default();
+        }
+        let only_reads = actions.forgets.is_empty()
+            && actions.restarts.is_empty()
+            && actions.counts.is_empty()
+            && actions.rows.is_empty()
+            && actions.whole.is_empty();
+        let mut takes = actions.takes.iter();
+        node.has_actions = !(only_reads && takes.all(|take| rules[take.column].is_simple));
+        if !node.has_actions {
+            for take in &actions.takes {
+                node.present.push(take.column);
+            }
+            for take in &actions.text {
+                node.text.push(take.column);
+            }
+        }
+    }
     let is_lost = |written: &Written| written.spots.iter().all(|&spot| !compiled.reached[spot]);
     if let Some(lost) = written.into_iter().find(is_lost) {
         let column: &ColumnPlan = &columns[lost.column];
@@ -336,6 +358,8 @@ fn cell_rules(
     let (Type::One(scalar) | Type::List(scalar)) = plan.data_type;
     let is_text = scalar == Scalar::Plain(DType::Utf8);
     CellRules {
+        // Decided last, because it depends on the others.
+        is_simple: false,
         scopes,
         is_text,
         is_list: matches!(plan.data_type, Type::List(_)),
@@ -369,6 +393,36 @@ fn cell_rules(
             })),
         },
     }
+}
+
+/// See [`CellRules::is_simple`].
+fn is_simple(table: &mapping::Table, read: &Read, rules: &CellRules) -> bool {
+    let in_attributes = read.places.iter().filter(|p| p.attribute.is_some()).count();
+    let places_are_simple = match in_attributes {
+        0 => {
+            read.text != mapping::Text::All
+                && are_side_by_side(read.places.iter().map(|place| &place.steps))
+        }
+        // Nothing lies inside an attribute.
+        count => count == read.places.len(),
+    };
+    places_are_simple
+        && are_side_by_side(table.rows.iter().map(|rows| &rows.steps))
+        && rules.scopes.is_empty()
+        && !rules.is_list
+        && rules.on_repeat == mapping::OnRepeat::Error
+        && rules.whitespace != Whitespace::Collapse
+        && rules.null_values.is_empty()
+        && !rules.invalid_is_missing
+}
+
+/// Whether the elements that these paths find never lie inside each other. Then
+/// they would be at different depths, and without `**` a path leads to one only.
+fn are_side_by_side<'p>(mut paths: impl Iterator<Item = &'p Vec<Step>>) -> bool {
+    let mut depth = None;
+    paths.all(|steps| {
+        !steps.contains(&Step::AnyDepth) && *depth.get_or_insert(steps.len()) == steps.len()
+    })
 }
 
 #[cfg(test)]
@@ -1005,6 +1059,141 @@ tables:
             outcome(&table("/r/a", &format!("v: {{{column}}}")), &xml),
             expected
         );
+    }
+
+    fn is_simple(yaml: &str) -> bool {
+        let plan = lower(&Mapping::from_yaml(yaml).unwrap_or_else(|e| panic!("{e:?}\n{yaml}")));
+        plan.unwrap().mapped.unwrap().rules[0].is_simple
+    }
+
+    #[rstest]
+    #[case("/r/a", "v", true)]
+    #[case("/r/a", "{path: b/v, type: float64, scale: 2, default: 1}", true)]
+    #[case("/r/a", "{path: [v, w, '*'], nullable: true, whitespace: keep}", true)]
+    #[case("/r/a", "{path: ['@v', 'b/@v', '**/c/@v']}", true)]
+    #[case("[/r/a, /r/b]", "v", true)]
+    // Rows or matches could lie inside each other.
+    #[case("/r/**/a", "v", false)]
+    #[case("[/r/a, /r/a/b]", "v", false)]
+    #[case("/r/a", "'**/v'", false)]
+    #[case("/r/a", "{path: [b, b/v]}", false)]
+    // Both can have the value.
+    #[case("/r/a", "{path: [v, 'v/@v']}", false)]
+    // More than one value, or not always an error.
+    #[case("/r/a", "../@v", false)]
+    #[case("/r/a", "{path: v, type: list<string>}", false)]
+    #[case("/r/a", "{path: v, on_repeat: first}", false)]
+    #[case("/r/a", "{path: v, text: all}", false)]
+    #[case("/r/a", "{path: v, whitespace: collapse}", false)]
+    #[case("/r/a", "{path: v, nullable: true, null_values: ['-']}", false)]
+    #[case(
+        "/r/a",
+        "{path: v, type: int8, nullable: true, on_invalid: missing}",
+        false
+    )]
+    fn a_column_is_simple(#[case] rows: &str, #[case] column: &str, #[case] expected: bool) {
+        assert_eq!(is_simple(&table(rows, &format!("v: {column}"))), expected);
+    }
+
+    /// The short way for simple columns gives what the general one does. A second
+    /// kind of row, which never occurs, is enough to need the general one.
+    #[test]
+    fn simple_columns_are_read_like_any_other() {
+        let elements = [
+            "",
+            "<v/>",
+            "<v></v>",
+            "<v> </v>",
+            "<v>1</v>",
+            "<v> 1 </v>",
+            "<v>1 2</v>",
+            "<v>x</v>",
+            "<v>12345</v>",
+            "<v>123<!-- -->45</v>",
+            "<v><![CDATA[   ]]></v><v>12</v>",
+            "<v>1<!-- -->2</v>",
+            "<v>1 <!-- --> 2</v>",
+            "<v>1&#50;</v>",
+            "<v>&#32;1</v>",
+            "<v>1&#32;</v>",
+            "<v>&amp; &lt;</v>",
+            "<v>&no;</v>",
+            "<v><![CDATA[]]></v>",
+            "<v><![CDATA[ ]]></v>",
+            "<v><![CDATA[ 1 ]]></v>",
+            "<v> <![CDATA[ ]]>1</v>",
+            "<v>1<![CDATA[]]> </v>",
+            "<v>1<b>2</b>3</v>",
+            "<v><b/></v>",
+            "<v> <b/> 1</v>",
+            "<v/><v/>",
+            "<v/><v>1</v>",
+            "<v> </v><v>1</v>",
+            "<v>1</v><v/>",
+            "<v>1</v><v>2</v>",
+            "<v><![CDATA[]]></v><v>1</v>",
+            "<v><![CDATA[ ]]></v><v>1</v>",
+        ];
+        let attributes = [
+            "",
+            "v=''",
+            "v=' '",
+            "v='1'",
+            "v=' 1 '",
+            "v='1&#50;'",
+            "v='&#32;1'",
+            "v='1\t2'",
+            "v='\n1'",
+            "v='12345'",
+            "v='x'",
+            "v='1' n:v='2'",
+            "v='' n:v='2'",
+        ];
+        let documents = (elements.iter().map(|v| format!("<a>{v}</a>")))
+            .chain(attributes.iter().map(|v| format!("<a {v}/>")))
+            .chain(elements.iter().map(|v| format!("<a v='7'>{v}</a>")));
+        let documents: Vec<String> = documents
+            .map(|row| format!("<r xmlns:n='u'>{row}<a><v>3</v></a><a v='4'/></r>"))
+            .collect();
+        let mut count = [0, 0];
+        for path in ["v", "'@v'"] {
+            for kind in ["string", "int32", "bool"] {
+                for missing in ["", ", nullable: true", ", default: 0"] {
+                    for how in ["", ", whitespace: keep", ", text: own"] {
+                        // The loader refuses settings that have no effect.
+                        if how.contains("whitespace") && kind != "string"
+                            || how.contains("text") && path != "v"
+                        {
+                            continue;
+                        }
+                        let column = format!("v: {{path: {path}, type: {kind}{missing}{how}}}");
+                        let of = |rows: &str| {
+                            let yaml = with_options("{max_value_bytes: 4}", rows, &column);
+                            (is_simple(&yaml), yaml)
+                        };
+                        let ((true, short), (false, general)) = (of("/r/a"), of("[/r/a, /r/a/a]"))
+                        else {
+                            panic!("{column}");
+                        };
+                        let (short, general) = (parser(&short), parser(&general));
+                        for xml in &documents {
+                            // An error has the paths of the rows in it.
+                            let read = |parser| match outcome_of(parser, xml) {
+                                Ok(tables) => Ok(show(&tables["t"])),
+                                Err(error) => Err(error
+                                    .to_string()
+                                    .replace(", /r/a/a/v", "")
+                                    .replace(", /r/a/a/@v", "")),
+                            };
+                            let found = read(&short);
+                            assert_eq!(found, read(&general), "{column}\n{xml}");
+                            count[usize::from(found.is_ok())] += 1;
+                        }
+                    }
+                }
+            }
+        }
+        assert!(count[0] > 1000 && count[1] > 1000, "{count:?}");
     }
 
     #[test]
