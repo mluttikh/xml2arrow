@@ -11,7 +11,9 @@
 
 use std::fmt::{self, Write};
 
-use crate::config::{Config, DType, FieldConfig, TableConfig, path_segments};
+use yaml_serde::Value;
+
+use crate::config::{Config, DType, FieldConfig, Metadata, TableConfig, path_segments};
 use crate::mapping::{Scalar, is_name};
 
 #[derive(Debug, Clone, PartialEq)]
@@ -61,6 +63,8 @@ pub(crate) enum Note {
     },
     /// Broken documents were let through.
     ChecksOff { option: &'static str },
+    /// The user's own data is not YAML that can be written again.
+    MetadataLost,
 }
 
 /// With this comment at the top, editors that use the YAML language server, such
@@ -95,6 +99,11 @@ pub(crate) fn migrate(config: &Config) -> Result<Migration, Vec<Note>> {
     }
 
     let mut yaml = format!("{SCHEMA_LINE}\nversion: 2-preview\n");
+    match &config.metadata {
+        Some(Metadata(Some(value))) => yaml.push_str(&metadata(value)),
+        Some(Metadata(None)) => migrator.notes.push(Note::MetadataLost),
+        None => {}
+    }
     yaml.push_str(&migrator.options());
     yaml.push_str(match options.trim_text {
         true => "defaults: {text: own}\n",
@@ -460,6 +469,41 @@ fn float(number: f64) -> String {
     format!("{digits}{dot}e{sign}{exponent}")
 }
 
+/// The user's own data. A map has a line for each key, as most of them are short.
+fn metadata(value: &Value) -> String {
+    match value {
+        Value::Mapping(map) if !map.is_empty() => map
+            .iter()
+            .fold("metadata:\n".to_string(), |lines, (key, value)| {
+                format!("{lines}  {}: {}\n", flow(key), flow(value))
+            }),
+        value => format!("metadata: {}\n", flow(value)),
+    }
+}
+
+/// Any YAML on one line.
+fn flow(value: &Value) -> String {
+    match value {
+        Value::Null => "null".to_string(),
+        Value::Bool(value) => value.to_string(),
+        Value::Number(number) => match number.as_f64() {
+            Some(value) if number.is_f64() => float(value),
+            _ => number.to_string(),
+        },
+        Value::String(text) => scalar(text),
+        Value::Sequence(items) => {
+            let items: Vec<String> = items.iter().map(flow).collect();
+            format!("[{}]", items.join(", "))
+        }
+        Value::Mapping(map) => {
+            let entry = |(key, value)| format!("{}: {}", flow(key), flow(value));
+            let entries: Vec<String> = map.iter().map(entry).collect();
+            format!("{{{}}}", entries.join(", "))
+        }
+        Value::Tagged(tagged) => format!("{} {}", tagged.tag, flow(&tagged.value)),
+    }
+}
+
 impl fmt::Display for Note {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -523,6 +567,10 @@ impl fmt::Display for Note {
                 f,
                 "'{option}: false' has no counterpart. Broken documents that it let through now \
                  fail"
+            ),
+            Self::MetadataLost => f.write_str(
+                "The 'metadata' of the config is left out, because it is not valid YAML; a key may \
+                 be in there twice. Copy it by hand",
             ),
         }
     }
@@ -589,7 +637,7 @@ mod tests {
                     let mut tables = config.tables.iter_mut();
                     tables.find(|t| t.name == *table).unwrap().levels.pop();
                 }
-                Note::Renamed { .. } => panic!("not in these configs"),
+                Note::Renamed { .. } | Note::MetadataLost => panic!("not in these configs"),
                 Note::ChecksOff { .. } => {
                     config.parser_options.validate_attributes = true;
                     config.parser_options.validate_closing_tags = true;
@@ -892,6 +940,50 @@ tables:
 
     const TABLE: &str = "tables: [{name: t, xml_path: /r, levels: [], fields: \
         [{name: v, xml_path: /r/a, data_type: Float64}]}]";
+
+    #[test]
+    fn metadata_is_taken_along() {
+        let old = "metadata:
+  owner: team a
+  versions: [v1.0, '1.10', 2, 1.0e-09]
+  # Not kept.
+  contact: {name: 'yes', since: 2024-01-31, active: yes, left: ~}
+  description: |
+    Two lines:
+    - with \"signs\" # in them
+  12: {}
+  [a, b]: !unit nm
+";
+        let expected = "metadata:
+  owner: \"team a\"
+  versions: [v1.0, \"1.10\", 2, 1.0e-9]
+  contact: {name: \"yes\", since: \"2024-01-31\", active: \"yes\", left: null}
+  description: \"Two lines:\\u000A- with \\\"signs\\\" # in them\\u000A\"
+  12: {}
+  [a, b]: !unit nm
+";
+        let migration = migrate(&config(&format!("{old}{TABLE}"))).unwrap();
+        assert_eq!(migration.notes, []);
+        let (_, after) = migration.yaml.split_once("version: 2-preview\n").unwrap();
+        assert!(after.starts_with(expected), "{after}");
+        new_parser(&migration.yaml);
+
+        let read = |yaml: &str| yaml_serde::from_str::<Value>(yaml).unwrap()["metadata"].clone();
+        assert_eq!(read(&migration.yaml), read(old));
+    }
+
+    #[rstest]
+    #[case("metadata: just a text", "metadata: \"just a text\"\n", 0)]
+    #[case("metadata: {}", "metadata: {}\n", 0)]
+    #[case("metadata: [{a: [1]}]", "metadata: [{a: [1]}]\n", 0)]
+    #[case("metadata: {a: 1, a: 2}", "", 1)]
+    fn metadata_of_any_shape(#[case] old: &str, #[case] new: &str, #[case] notes: usize) {
+        let migration = migrate(&config(&format!("{old}\n{TABLE}"))).unwrap();
+        assert_eq!(migration.notes, vec![Note::MetadataLost; notes]);
+        let start = format!("{SCHEMA_LINE}\nversion: 2-preview\n{new}defaults:");
+        assert!(migration.yaml.starts_with(&start), "{}", migration.yaml);
+        new_parser(&migration.yaml);
+    }
 
     #[rstest]
     #[case(1e-9, "1.0e-9")]

@@ -188,7 +188,8 @@ impl fmt::Display for Check {
 /// documents that version 1 refused can now be read. Try [`diff`](fn@diff) on a few
 /// documents of your own.
 ///
-/// Comments in the old file are not kept.
+/// What the old file has under a `metadata` key of its own is kept. Comments and
+/// other keys that version 1 ignores are not.
 ///
 /// # Errors
 ///
