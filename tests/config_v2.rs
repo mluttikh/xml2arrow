@@ -237,22 +237,38 @@ fn a_config_refuses_version_2_and_names_the_way(#[case] version: &str) {
 
 // --- Parse errors ---
 
-/// The advice in an error has to be right for version 2 as well.
+/// These errors name the option of version 1, because their texts are not to change.
+/// The reference says what it is called in version 2.
 #[rstest]
-#[case("", "<data><item>", "options.truncated")]
+#[case(
+    "",
+    "<data><item>",
+    "parser_options.allow_truncated_input",
+    "| `truncated` |"
+)]
 #[case(
     "max_value_bytes: 1",
     "<data><item><v>123</v></item></data>",
-    "options.max_value_bytes"
+    "parser_options.max_value_bytes",
+    "| `max_value_bytes` |"
 )]
 #[case(
     "unmatched: error, stop_after: [/data/x]",
     "<data><x/></data>",
-    "options.stop_after"
+    "parser_options.stop_at_paths",
+    "| `stop_after` |"
 )]
-fn parse_errors_name_the_option(#[case] options: &str, #[case] xml: &str, #[case] name: &str) {
+fn the_reference_translates_options_in_errors(
+    #[case] options: &str,
+    #[case] xml: &str,
+    #[case] name: &str,
+    #[case] entry: &str,
+) {
     let yaml = format!("{VERSION_2}options: {{{options}}}\n");
     let parser = Parser::from_yaml_str(&yaml).unwrap();
     let error = parser.parse_slice(xml.as_bytes()).unwrap_err().to_string();
     assert!(error.contains(name), "{error}");
+    let reference = include_str!("../docs/config-v2.md");
+    assert!(reference.contains("The text of some errors names"));
+    assert!(reference.contains(entry));
 }

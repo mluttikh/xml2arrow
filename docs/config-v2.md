@@ -378,6 +378,10 @@ tables:
 | `truncated` | `error`, `accept` | `error` | `allow_truncated_input` |
 | `max_value_bytes` | number | no limit | same |
 
+The text of some errors names an option as version 1 does, for example
+`parser_options.allow_truncated_input`. The last column of this table says which
+one is meant.
+
 **Namespaces.** A name without a prefix matches that name in any namespace. To be
 exact, name the namespace once and use your own prefix:
 
